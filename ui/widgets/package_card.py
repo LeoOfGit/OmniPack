@@ -131,14 +131,14 @@ class PackageCard(QFrame):
             spacer_lbl.setFixedWidth(16)
             row_layout.addWidget(spacer_lbl)
 
-        # Checkbox (not for missing packages)
-        if not pkg.is_missing:
-            self.checkbox = QCheckBox()
-            self.checkbox.setChecked(pkg.is_selected)
-            self.checkbox.stateChanged.connect(self._on_check_changed)
-            row_layout.addWidget(self.checkbox)
+        # Checkbox (always created for alignment, but disabled for missing packages)
+        self.checkbox = QCheckBox()
+        self.checkbox.setChecked(pkg.is_selected)
+        if pkg.is_missing:
+            self.checkbox.setEnabled(False)
         else:
-            self.checkbox = None
+            self.checkbox.stateChanged.connect(self._on_check_changed)
+        row_layout.addWidget(self.checkbox)
 
         # Name
         display_name = pkg.metadata.get("display_name", pkg.name) if pkg.metadata else pkg.name
@@ -148,6 +148,7 @@ class PackageCard(QFrame):
         location = pkg.metadata.get("location") if pkg.metadata else None
         install_path = pkg.metadata.get("install_path") if pkg.metadata else None
         env_type = str(getattr(self.env, "type", "") or "").lower() if self.env else ""
+        pkg_manager = str(pkg.metadata.get("package_manager", "")).lower() if pkg.metadata else ""
         
         if env_type == "system" and location == "user":
             name_lbl.setText(f"{display_name} <span style='color: #42A5F5; font-weight: bold;'>[user]</span>")
@@ -162,6 +163,9 @@ class PackageCard(QFrame):
                 name_lbl.setText(f"{display_name} <span style='color: #FF9800; font-weight: bold;'>[sys]</span> <span style='color: #42A5F5; font-weight: bold;'>[user]</span>")
             else:
                 name_lbl.setText(display_name)
+        elif env_type == "global" and pkg_manager == "pnpm":
+            name_lbl.setText(f"{display_name} <span style='color: #F69220; font-weight: bold;'>[pnpm]</span>")
+            name_lbl.setToolTip(f"{display_name}\nGlobally installed via pnpm")
         else:
             name_lbl.setText(display_name)
             
@@ -368,7 +372,7 @@ class PackageCard(QFrame):
             )
 
     def set_checked(self, checked: bool):
-        if self.checkbox:
+        if self.checkbox and not getattr(self.pkg, "is_missing", False):
             self.pkg.is_selected = checked
             self.checkbox.blockSignals(True)
             self.checkbox.setChecked(checked)
@@ -414,29 +418,38 @@ class PackageCard(QFrame):
         base_target = str(metadata.get("target_id", self.pkg.name))
         location = metadata.get("location")
         version = str(self.pkg.version).strip()
+        env_type = str(getattr(self.env, "type", "") or "").lower() if self.env else ""
         
-        if location:
-            # If location is a physical path (e.g. C:\...), resolve it to a scope
-            if "\\" in location or "/" in location or ":" in location:
-                import os
-                user_profile = os.environ.get("USERPROFILE", "").lower()
-                if user_profile and location.lower().startswith(user_profile):
-                    location = "user"
-                elif "c:\\users\\" in location.lower():
-                    location = "user"
-                else:
-                    location = "system"
-        
-        parts = [base_target]
-        if location:
-            parts.append(location)
-            if version:
-                parts.append(version)
-        elif version:
-            parts.append("")  # empty location placeholder
-            parts.append(version)
+        if env_type == "winget":
+            if location:
+                # If location is a physical path (e.g. C:\...), resolve it to a scope
+                if "\\" in location or "/" in location or ":" in location:
+                    import os
+                    user_profile = os.environ.get("USERPROFILE", "").lower()
+                    if user_profile and location.lower().startswith(user_profile):
+                        location = "user"
+                    elif "c:\\users\\" in location.lower():
+                        location = "user"
+                    else:
+                        location = "system"
             
-        return ":".join(parts)
+            parts = [base_target]
+            if location:
+                parts.append(location)
+                if version:
+                    parts.append(version)
+            elif version:
+                parts.append("")  # empty location placeholder
+                parts.append(version)
+                
+            return ":".join(parts)
+
+        # Pip system package with scope (user / system)
+        if location and env_type == "system":
+            return f"{base_target}:{location}"
+
+        # Standard package target for npm, pip virtualenvs, etc.
+        return base_target
 
     def _on_compound_btn_clicked(self):
         from PySide6.QtWidgets import QMenu

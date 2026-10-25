@@ -25,14 +25,49 @@ class ShellCommandRenderer:
 
     @staticmethod
     def _render_cmd(cmd_list: list[str]) -> str:
+        if cmd_list and str(cmd_list[0]).lower() == "start":
+            # cmd.exe internal 'start' syntax: start ["title"] [/wait] [options] <exe> [args...]
+            # subprocess.list2cmdline escapes '""' to '\"\"' which breaks start's title parsing!
+            # We preserve literal '""' as the empty title.
+            parts = []
+            for arg in cmd_list:
+                s_arg = str(arg)
+                if s_arg == '""':
+                    parts.append('""')
+                else:
+                    parts.append(subprocess.list2cmdline([s_arg]))
+            return " ".join(parts)
         return subprocess.list2cmdline(cmd_list)
 
     @staticmethod
     def _render_posix(cmd_list: list[str]) -> str:
+        if cmd_list and str(cmd_list[0]).lower() == "start":
+            # Strip Windows 'start "" /wait' wrapper on POSIX
+            filtered = [
+                str(a) for a in cmd_list[1:]
+                if str(a).lower() not in {'""', '/wait', '-wait'}
+            ]
+            if filtered:
+                return " ".join(shlex.quote(str(arg)) for arg in filtered)
         return " ".join(shlex.quote(str(arg)) for arg in cmd_list)
 
     @staticmethod
     def _render_pwsh(cmd_list: list[str]) -> str:
+        if cmd_list and str(cmd_list[0]).lower() == "start":
+            # Translate 'start "" /wait exe args...' to PowerShell 'Start-Process -FilePath exe -ArgumentList @(...) -Wait'
+            sub_args = [
+                str(a) for a in cmd_list[1:]
+                if str(a).lower() not in {'""', '/wait', '-wait'}
+            ]
+            if sub_args:
+                target_exe = sub_args[0]
+                remaining_args = sub_args[1:]
+                exe_quoted = ShellCommandRenderer._pwsh_quote(target_exe)
+                if remaining_args:
+                    arg_elements = ", ".join(ShellCommandRenderer._pwsh_quote(a) for a in remaining_args)
+                    return f"Start-Process -FilePath {exe_quoted} -ArgumentList @({arg_elements}) -Wait"
+                return f"Start-Process -FilePath {exe_quoted} -Wait"
+
         # PowerShell renderer should safely quote each argument instead of using --%
         exe = str(cmd_list[0])
         exe_quoted = ShellCommandRenderer._pwsh_quote(exe)

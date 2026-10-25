@@ -1,6 +1,6 @@
 import os
 import shutil
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Signal, QThread
 
 from core.manager_base import Environment, Package, PackageManager
 from core.network_proxy import normalize_proxy_settings
@@ -10,6 +10,7 @@ from core.winget_helpers import (
     build_winget_command,
     extract_version_from_name,
     find_winget_executable,
+    find_winget_manifest_file,
     get_winget_version,
     is_default_source,
     parse_winget_table,
@@ -34,10 +35,12 @@ def _winget_settings_snapshot(config_mgr) -> dict:
 
 class WingetScanWorker(BaseCmdWorker):
     env_scanned = Signal(Environment)
+    step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
 
     # Global cache to prevent redundant scans when System and User environments are refreshed together
     _last_global_scan_time = 0.0
     _last_global_scan_data = None  # Tuple[list[dict], dict]
+    _admin_settings_ensured = False
 
     def __init__(self, env: Environment, settings: dict, proxy_settings=None):
         super().__init__()
@@ -58,9 +61,9 @@ class WingetScanWorker(BaseCmdWorker):
             return []
 
         if result.returncode != 0:
-            stderr_strip = stderr.strip()
-            if stderr_strip:
-                self._log(stderr_strip, "stderr")
+            err_msg = (stderr.strip() or stdout.strip())
+            if err_msg:
+                self._log(f"WinGet command failed ({result.returncode}): {err_msg[:200]}", "stderr")
             return []
         
         rows = parse_winget_table(stdout, mode=mode)
@@ -83,6 +86,15 @@ class WingetScanWorker(BaseCmdWorker):
                 self.env_scanned.emit(self.env)
                 return
 
+            # Ensure WinGet admin settings are enabled sequentially before any query runs
+            if os.name == "nt" and not WingetScanWorker._admin_settings_ensured:
+                WingetScanWorker._admin_settings_ensured = True
+                from core.utils import is_admin
+                if is_admin():
+                    if self.proxy_url:
+                        self._run_command([winget, "settings", "--enable", "ProxyCommandLineOptions"], capture_output=True, stream_stdout=False, stream_stderr=False, timeout=5.0)
+                    self._run_command([winget, "settings", "--enable", "LocalManifestFiles"], capture_output=True, stream_stdout=False, stream_stderr=False, timeout=5.0)
+
             import time
             now = time.monotonic()
             
@@ -90,9 +102,12 @@ class WingetScanWorker(BaseCmdWorker):
             if WingetScanWorker._last_global_scan_data and (now - WingetScanWorker._last_global_scan_time < 30):
                 installed_rows, visible_update_map = WingetScanWorker._last_global_scan_data
                 self._log("Using cached WinGet scan results.", "system")
+                self.step_changed.emit(1, "Scan Installed", 2)
+                self.step_changed.emit(2, "Check Upgrades", 2)
             else:
                 # Consolidate scans into one 'all' list to avoid missing packages and reduce lagginess
                 # We remove --scope and use "all" to ensure we see every package installed on the system.
+                self.step_changed.emit(1, "Scan Installed", 2)
                 installed_rows = self._capture_rows(
                     build_winget_command(
                         "list",
@@ -107,6 +122,7 @@ class WingetScanWorker(BaseCmdWorker):
 
                 # We fetch the 'upgrade-available' list (without --include-pinned) to detect which 
                 # updates are being blocked by a pin.
+                self.step_changed.emit(2, "Check Upgrades", 2)
                 visible_updates = self._capture_rows(
                     build_winget_command(
                         "list",
@@ -120,6 +136,24 @@ class WingetScanWorker(BaseCmdWorker):
                     ),
                     mode="installed",
                 )
+
+                # Robust fallback: if proxy was specified but returned 0 updates,
+                # retry via direct connection in case proxy connection to WinGet sources failed
+                if not visible_updates and self.proxy_url:
+                    self._log("No updates detected via proxy. Retrying update check via direct connection...", "system")
+                    visible_updates = self._capture_rows(
+                        build_winget_command(
+                            "list",
+                            "--upgrade-available",
+                            source_name=self.settings.get("default_source", ""),
+                            scope_value="all",
+                            include_unknown=self.settings.get("include_unknown_versions", False),
+                            count=1000,
+                            winget_path=self.settings.get("winget_path", ""),
+                            proxy_url="",
+                        ),
+                        mode="installed",
+                    )
 
                 visible_update_map = {
                     build_package_key(row.get("id", ""), row.get("name", ""), row.get("source", "")): row
@@ -312,16 +346,30 @@ class WingetScanWorker(BaseCmdWorker):
                         badges.append({"text": "[Win32]", "tooltip": "Classic Desktop App (Registry)"})
                     
                     # Traditional apps location check
-                    if loc:
-                        loc_lower = loc.lower()
-                        if "\\package cache\\" in loc_lower:
+                    from core.winget_helpers import find_uninstall_entry
+                    arp_entry = find_uninstall_entry(pkg_name, pkg_id)
+                    if arp_entry and arp_entry.get("scope") == "user":
+                        location = "user"
+                    elif loc:
+                        clean_loc = loc.strip('"\'').lower()
+                        if "\\package cache\\" in clean_loc:
                             location = "system"
-                        elif user_profile and loc_lower.startswith(user_profile):
+                        elif user_profile and clean_loc.startswith(user_profile):
                             location = "user"
-                        elif loc_lower.startswith("c:\\users\\"):
+                        elif clean_loc.startswith("c:\\users\\"):
                             location = "user"
                         else:
                             location = "system"
+                    elif arp_entry:
+                        check_str = (arp_entry.get("uninstall_string", "") + " " + arp_entry.get("display_icon", "")).lower()
+                        if user_profile and user_profile in check_str:
+                            location = "user"
+                        elif "c:\\users\\" in check_str:
+                            location = "user"
+                        else:
+                            location = "system"
+                    else:
+                        location = "system"
 
                 # Check if it is Python and physically in Program Files, treat it as a system installation
                 is_system_python = False
@@ -641,6 +689,7 @@ class WingetManager(PackageManager):
     install_done = Signal(str, str, bool)         # env_path, package_ref, success
     pin_done = Signal(str, str, bool, bool)       # env_path, package_id, success, enabled
     pin_state_ready = Signal(str, str, bool)      # env_path, package_id, is_pinned
+    scan_step_changed = Signal(Environment, int, str, int)  # env, step_idx, step_name, total_steps
 
     def __init__(self, config_mgr):
         super().__init__()
@@ -725,6 +774,11 @@ class WingetManager(PackageManager):
         worker.env_scanned.connect(self._on_env_scanned)
         worker.log_msg.connect(self.log_msg)
         worker.log_batch.connect(self.log_batch)
+        worker.step_changed.connect(
+            lambda step_idx, step_name, total_steps, e=env: self.scan_step_changed.emit(
+                e, step_idx, step_name, total_steps
+            )
+        )
         self._active_workers.append(worker)
         worker.finished.connect(lambda: self._active_workers.remove(worker) if worker in self._active_workers else None)
         worker.start()
@@ -743,47 +797,140 @@ class WingetManager(PackageManager):
 
     def build_update_fallback_install_command(self, env: Environment, package_spec: dict) -> list[str]:
         pkg_id = str(package_spec.get("package_id", "") or package_spec.get("target_id", "") or package_spec.get("name", "")).strip()
+        pkg_name = str(package_spec.get("name", "")).strip()
+        clean_id = pkg_id
+        if clean_id.lower().startswith("msix\\"):
+            clean_id = clean_id[5:]
+        elif clean_id.lower().startswith("arp\\"):
+            clean_id = clean_id[4:]
+
+        from core.winget_helpers import find_uninstall_entry
+        arp_entry = find_uninstall_entry(pkg_name, clean_id)
         scope = self._resolve_scope(env, package_spec, self._current_settings().get("default_scope", "all"))
-        return build_winget_command(
+        if arp_entry and arp_entry.get("scope") == "user":
+            scope = "user"
+
+        raw_cmd = build_winget_command(
             "install",
             "--id",
-            pkg_id,
-            source_name=package_spec.get("source", "") or self._current_settings().get("default_source", ""),
-            scope_value=scope,
+            clean_id,
+            source_name=package_spec.get("source", ""),
+            scope_value=scope if scope in {"user", "machine"} else "",
             install_mode=self._current_settings().get("install_mode", "default"),
             accept_package_agreements=True,
             exact=True,
             winget_path=self._current_settings().get("winget_path", ""),
             proxy_url=self._get_proxy_url(),
         )
+        from core.utils import is_admin
+        if is_admin() and scope == "user":
+            from core.de_elevate import get_de_elevate_command_prefix
+            return get_de_elevate_command_prefix() + raw_cmd
+        return raw_cmd
 
     def build_update_command(self, env: Environment, package_spec: dict) -> list[str]:
         pkg_id = str(package_spec.get("package_id", "") or package_spec.get("target_id", "") or package_spec.get("name", "")).strip()
+        pkg_name = str(package_spec.get("name", "")).strip()
+        clean_id = pkg_id
+        if clean_id.lower().startswith("msix\\"):
+            clean_id = clean_id[5:]
+        elif clean_id.lower().startswith("arp\\"):
+            clean_id = clean_id[4:]
+
+        from core.winget_helpers import find_uninstall_entry
+        arp_entry = find_uninstall_entry(pkg_name, clean_id)
         scope = self._resolve_scope(env, package_spec, self._current_settings().get("default_scope", "all"))
-        cmd = build_winget_command(
+        if arp_entry and arp_entry.get("scope") == "user":
+            scope = "user"
+
+        raw_cmd = build_winget_command(
             "upgrade",
             "--id",
-            pkg_id,
-            source_name=package_spec.get("source", "") or self._current_settings().get("default_source", ""),
-            scope_value=scope,
+            clean_id,
+            source_name=package_spec.get("source", ""),
+            scope_value=scope if scope in {"user", "machine"} else "",
             install_mode=self._current_settings().get("install_mode", "default"),
             accept_package_agreements=True,
             exact=True,
             winget_path=self._current_settings().get("winget_path", ""),
             proxy_url=self._get_proxy_url(),
         )
-        return cmd
+        from core.utils import is_admin
+        if is_admin() and scope == "user":
+            from core.de_elevate import get_de_elevate_command_prefix
+            return get_de_elevate_command_prefix() + raw_cmd
+        return raw_cmd
 
     def build_remove_command(self, env: Environment, package_spec: dict) -> list[str]:
         pkg_id = str(package_spec.get("package_id", "") or package_spec.get("target_id", "") or package_spec.get("name", "")).strip()
+        pkg_name = str(package_spec.get("name", "")).strip()
         scope = self._resolve_scope(env, package_spec, self._current_settings().get("default_scope", "all"))
+        install_mode = self._current_settings().get("install_mode", "default")
+
+        # 1. Check if UWP / MSIX package
+        clean_id = pkg_id
+        is_uwp = clean_id.lower().startswith("msix\\")
+        if is_uwp:
+            clean_name = clean_id[5:]
+            if "_" in clean_name:
+                clean_name = clean_name.split("_")[0]
+            return [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"Get-AppxPackage -Name '*{clean_name}*' | Remove-AppxPackage"
+            ]
+
+        # Strip arp\ prefix if present
+        if clean_id.lower().startswith("arp\\"):
+            clean_id = clean_id[4:]
+
+        # Query registry entry for this package to reliably discover uninstaller and actual scope
+        from core.winget_helpers import find_uninstall_entry, build_native_uninstall_command
+        arp_entry = find_uninstall_entry(pkg_name, clean_id)
+        if arp_entry and arp_entry.get("scope") == "user":
+            scope = "user"
+
+        from core.utils import is_admin
+        # 2. Check if running as Admin and package is user-scoped (WinGet 1.29+ blocks elevated user uninstalls)
+        if is_admin() and scope == "user":
+            # Tier 1: Try Native ARP registry uninstaller first (executes vendor uninstaller to remove all files)
+            if arp_entry and (arp_entry.get("uninstall_string") or arp_entry.get("quiet_uninstall_string")):
+                native_cmd = build_native_uninstall_command(arp_entry, install_mode=install_mode)
+                if native_cmd:
+                    return native_cmd
+
+            # Tier 2: De-elevation fallback (drops elevation to run winget under standard user token)
+            from core.de_elevate import get_de_elevate_command_prefix
+            raw_winget_cmd = build_winget_command(
+                "uninstall",
+                "--id",
+                clean_id,
+                source_name=package_spec.get("source", ""),
+                scope_value="user",
+                install_mode=install_mode,
+                accept_package_agreements=False,
+                exact=True,
+                winget_path=self._current_settings().get("winget_path", ""),
+                proxy_url=self._get_proxy_url(),
+            )
+            return get_de_elevate_command_prefix() + raw_winget_cmd
+
+        # 3. If native uninstaller exists and package was not from winget source, prefer native uninstaller
+        if arp_entry and not package_spec.get("source") and (arp_entry.get("uninstall_string") or arp_entry.get("quiet_uninstall_string")):
+            native_cmd = build_native_uninstall_command(arp_entry, install_mode=install_mode)
+            if native_cmd:
+                return native_cmd
+
+        # 4. Standard removal (non-admin or machine scope)
         cmd = build_winget_command(
             "uninstall",
             "--id",
-            pkg_id,
-            source_name=package_spec.get("source", "") or self._current_settings().get("default_source", ""),
-            scope_value=scope,
-            install_mode=self._current_settings().get("install_mode", "default"),
+            clean_id,
+            source_name=package_spec.get("source", ""),
+            scope_value=scope if scope in {"user", "machine"} else "",
+            install_mode=install_mode,
             accept_package_agreements=False,
             exact=True,
             winget_path=self._current_settings().get("winget_path", ""),
@@ -829,18 +976,27 @@ class WingetManager(PackageManager):
         elif clean_id.lower().startswith("arp\\"):
             clean_id = clean_id[4:]
 
+        from core.winget_helpers import find_uninstall_entry
+        arp_entry = find_uninstall_entry("", clean_id)
+        if arp_entry and arp_entry.get("scope") == "user":
+            resolved_scope = "user"
+
         cmd = build_winget_command(
             "install",
             "--id",
             clean_id,
             source_name=self._current_settings().get("default_source", ""),
-            scope_value=resolved_scope,
+            scope_value=resolved_scope if resolved_scope in {"user", "machine"} else "",
             install_mode=self._current_settings().get("install_mode", "default"),
             accept_package_agreements=True,
             exact=True,
             winget_path=self._current_settings().get("winget_path", ""),
             proxy_url=self._get_proxy_url(),
         )
+        from core.utils import is_admin
+        if is_admin() and resolved_scope == "user":
+            from core.de_elevate import get_de_elevate_command_prefix
+            return get_de_elevate_command_prefix() + cmd
         return cmd
 
     def set_pin_state(self, env: Environment, package_spec: dict, enabled: bool):
@@ -862,3 +1018,197 @@ class WingetManager(PackageManager):
         self._active_workers.append(worker)
         worker.finished.connect(lambda: self._active_workers.remove(worker) if worker in self._active_workers else None)
         worker.start()
+
+    def build_download_command(self, env: Environment, package_spec: dict, download_dir: str) -> list[str]:
+        pkg_id = str(package_spec.get("package_id", "") or package_spec.get("target_id", "") or package_spec.get("name", "")).strip()
+        pkg_name = str(package_spec.get("name", "")).strip()
+        clean_id = pkg_id
+        if clean_id.lower().startswith("msix\\"):
+            clean_id = clean_id[5:]
+        elif clean_id.lower().startswith("arp\\"):
+            clean_id = clean_id[4:]
+
+        from core.winget_helpers import find_uninstall_entry
+        arp_entry = find_uninstall_entry(pkg_name, clean_id)
+        scope = self._resolve_scope(env, package_spec, self._current_settings().get("default_scope", "all"))
+        if arp_entry and arp_entry.get("scope") == "user":
+            scope = "user"
+
+        cmd = build_winget_command(
+            "download",
+            "--id",
+            clean_id,
+            "-d",
+            download_dir,
+            source_name=package_spec.get("source", ""),
+            scope_value=scope if scope in {"user", "machine"} else "",
+            accept_package_agreements=True,
+            accept_source_agreements=True,
+            exact=True,
+            winget_path=self._current_settings().get("winget_path", ""),
+            proxy_url=self._get_proxy_url(),
+        )
+        return cmd
+
+    def build_manifest_install_command(self, env: Environment, manifest_path: str, package_spec: dict = None) -> list[str]:
+        scope = "all"
+        if package_spec:
+            pkg_id = str(package_spec.get("package_id", "") or package_spec.get("target_id", "") or package_spec.get("name", "")).strip()
+            pkg_name = str(package_spec.get("name", "")).strip()
+            clean_id = pkg_id
+            if clean_id.lower().startswith("msix\\"):
+                clean_id = clean_id[5:]
+            elif clean_id.lower().startswith("arp\\"):
+                clean_id = clean_id[4:]
+
+            from core.winget_helpers import find_uninstall_entry
+            arp_entry = find_uninstall_entry(pkg_name, clean_id)
+            scope = self._resolve_scope(env, package_spec, self._current_settings().get("default_scope", "all"))
+            if arp_entry and arp_entry.get("scope") == "user":
+                scope = "user"
+
+        cmd = build_winget_command(
+            "install",
+            "--manifest",
+            manifest_path,
+            scope_value=scope if scope in {"user", "machine"} else "",
+            install_mode=self._current_settings().get("install_mode", "default"),
+            accept_package_agreements=True,
+            accept_source_agreements=True,
+            winget_path=self._current_settings().get("winget_path", ""),
+            proxy_url=self._get_proxy_url(),
+        )
+        from core.utils import is_admin
+        if is_admin() and scope == "user":
+            from core.de_elevate import get_de_elevate_command_prefix
+            return get_de_elevate_command_prefix() + cmd
+        return cmd
+
+
+class WingetConcurrentDownloadWorker(QThread):
+    progress_changed = Signal(int, int)  # current, total
+    pkg_started = Signal(str, str)  # pkg_id, pkg_name
+    pkg_finished = Signal(str, str, bool, str)  # pkg_id, pkg_name, success, manifest_path
+    batch_finished = Signal(dict)  # results: {pkg_id: {"success": bool, "manifest_path": str, "error": str}}
+    log_msg = Signal(str, str)  # msg, level
+
+    def __init__(self, tasks: list, winget_mgr, max_workers: int = 3, parent=None):
+        super().__init__(parent)
+        self.tasks = tasks
+        self.winget_mgr = winget_mgr
+        self.max_workers = max(1, min(max_workers, 6))
+        self._is_cancelled = False
+        self._results = {}
+
+    def cancel(self):
+        self._is_cancelled = True
+
+    def run(self):
+        total = len(self.tasks)
+        if total == 0:
+            self.batch_finished.emit({})
+            return
+
+        completed_count = 0
+        from concurrent.futures.thread import ThreadPoolExecutor
+        from concurrent.futures._base import as_completed
+
+        self.log_msg.emit(f"Starting concurrent download for {total} packages (concurrency: {self.max_workers})...", "system")
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            future_to_task = {}
+            for t in self.tasks:
+                if self._is_cancelled:
+                    break
+                f = executor.submit(self._download_single, t)
+                future_to_task[f] = t
+
+            for future in as_completed(future_to_task):
+                task = future_to_task[future]
+                pkg_spec = task.get("package_spec", {})
+                pkg_id = str(pkg_spec.get("package_id", "") or pkg_spec.get("target_id", "") or pkg_spec.get("name", "")).strip()
+                pkg_name = str(pkg_spec.get("name", "") or pkg_id).strip()
+                try:
+                    res = future.result()
+                    self._results[pkg_id] = res
+                    completed_count += 1
+                    self.progress_changed.emit(completed_count, total)
+                    self.pkg_finished.emit(pkg_id, pkg_name, res.get("success", False), res.get("manifest_path", ""))
+                    if res.get("success"):
+                        self.log_msg.emit(f"[✓] Downloaded {pkg_name} ({pkg_id}) successfully.", "success")
+                    else:
+                        err = res.get("error", "Unknown error")
+                        self.log_msg.emit(f"[!] Download failed for {pkg_name} ({pkg_id}): {err} (will fallback to online update).", "warning")
+                except Exception as exc:
+                    self._results[pkg_id] = {"success": False, "manifest_path": "", "error": str(exc)}
+                    completed_count += 1
+                    self.progress_changed.emit(completed_count, total)
+                    self.pkg_finished.emit(pkg_id, pkg_name, False, "")
+                    self.log_msg.emit(f"[!] Download exception for {pkg_name}: {exc}", "warning")
+
+        self.batch_finished.emit(self._results)
+
+    def _download_single(self, task: dict) -> dict:
+        if self._is_cancelled:
+            return {"success": False, "manifest_path": "", "error": "Cancelled"}
+
+        env = task["env"]
+        pkg_spec = task["package_spec"]
+        base_download_dir = task["download_dir"]
+        pkg_id = str(pkg_spec.get("package_id", "") or pkg_spec.get("target_id", "") or pkg_spec.get("name", "")).strip()
+        pkg_name = str(pkg_spec.get("name", "") or pkg_id).strip()
+
+        safe_dir_name = "".join(c if (c.isalnum() or c in ".-_") else "_" for c in pkg_id)
+        target_dir = os.path.join(base_download_dir, safe_dir_name)
+        os.makedirs(target_dir, exist_ok=True)
+
+        self.pkg_started.emit(pkg_id, pkg_name)
+        self.log_msg.emit(f"[*] Downloading {pkg_name} ({pkg_id})...", "system")
+
+        cmd = self.winget_mgr.build_download_command(env, pkg_spec, target_dir)
+
+        import subprocess
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300,
+                creationflags=creationflags,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode == 0:
+                manifest_path = find_winget_manifest_file(target_dir, pkg_id)
+                return {
+                    "success": True,
+                    "manifest_path": manifest_path or "",
+                    "error": "",
+                }
+            else:
+                stderr_text = proc.stderr.strip() if proc.stderr else proc.stdout.strip()
+                manifest_path = find_winget_manifest_file(target_dir, pkg_id)
+                if manifest_path:
+                    return {
+                        "success": True,
+                        "manifest_path": manifest_path,
+                        "error": "",
+                    }
+                return {
+                    "success": False,
+                    "manifest_path": "",
+                    "error": stderr_text or f"Returncode {proc.returncode}",
+                }
+        except subprocess.TimeoutExpired:
+            return {
+                "success": False,
+                "manifest_path": "",
+                "error": "Download timed out (300s)",
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "manifest_path": "",
+                "error": str(e),
+            }

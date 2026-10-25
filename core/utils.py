@@ -5,6 +5,7 @@ import subprocess
 import sys
 import re
 import tempfile
+import json
 from pathlib import Path
 
 _ANSI_ESCAPE_PATTERN = re.compile(
@@ -90,6 +91,53 @@ def _is_frozen():
     file_dir = os.path.abspath(os.path.dirname(__file__))
     temp_dir = os.path.abspath(tempfile.gettempdir())
     return file_dir.lower().startswith(temp_dir.lower())
+
+
+def is_self_hosting_env(env_path: str) -> bool:
+    """Check if the given environment path is the one currently hosting this running OmniPack instance.
+
+    When running from source, the Python interpreter and active packages (like PySide6)
+    are locked by the OS on Windows. Modifying or upgrading this environment while
+    OmniPack is running will lead to file access conflicts (WinError 32 / WinError 5).
+    """
+    if not env_path:
+        return False
+
+    # In compiled/frozen builds (e.g. standalone exe), OmniPack runs from an
+    # independent runtime/temp bundle and does not lock user project environments.
+    if _is_frozen():
+        return False
+
+    try:
+        norm_target = os.path.normcase(os.path.realpath(os.path.abspath(env_path)))
+
+        # 1. Match against active sys.prefix
+        if sys.prefix:
+            norm_prefix = os.path.normcase(os.path.realpath(os.path.abspath(sys.prefix)))
+            if norm_target == norm_prefix:
+                return True
+            scripts_dir = os.path.normcase(os.path.join(norm_prefix, "scripts"))
+            bin_dir = os.path.normcase(os.path.join(norm_prefix, "bin"))
+            if norm_target in {scripts_dir, bin_dir}:
+                return True
+
+        # 2. Match against active sys.executable
+        if sys.executable:
+            norm_exe = os.path.normcase(os.path.realpath(os.path.abspath(sys.executable)))
+            if norm_target == norm_exe:
+                return True
+            exe_dir = os.path.dirname(norm_exe)
+            if norm_target == exe_dir:
+                return True
+            # If executable is inside Scripts or bin (typical venv layout)
+            if os.path.basename(exe_dir).lower() in {"scripts", "bin"}:
+                exe_parent = os.path.dirname(exe_dir)
+                if norm_target == exe_parent:
+                    return True
+    except Exception:
+        pass
+
+    return False
 
 
 def get_app_root():
@@ -429,7 +477,78 @@ def get_uv_path(config_mgr=None):
     if sys_uv:
         return sys_uv
 
+    # 4. Common fallback locations
+    if sys.platform == "win32":
+        user_home = os.environ.get("USERPROFILE", "")
+        cargo_uv = os.path.join(user_home, ".cargo", "bin", "uv.exe")
+        if os.path.exists(cargo_uv):
+            return cargo_uv
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            prog_uv = os.path.join(local_app, "Programs", "uv", "uv.exe")
+            if os.path.exists(prog_uv):
+                return prog_uv
+
     return "uv"
+
+
+def is_uv_installed(config_mgr=None) -> bool:
+    """Check whether a working uv binary is available on the machine."""
+    path = get_uv_path(config_mgr)
+    if path and path != "uv" and os.path.exists(path):
+        return True
+    return bool(shutil.which("uv"))
+
+
+def get_pnpm_path(config_mgr=None) -> str:
+    """
+    Returns the path to the 'pnpm' executable following a priority list:
+    1. User specified in config (if config_mgr provided).
+    2. Built-in (bundled with OmniPack in the bin directory or persistent root bin).
+    3. System PATH.
+    4. Common default Windows installation locations (e.g. %LOCALAPPDATA%\\pnpm\\pnpm.exe, %APPDATA%\\npm\\pnpm.cmd).
+    """
+    # 1. User specified
+    if config_mgr and hasattr(config_mgr, "config") and hasattr(config_mgr.config, "npm_settings"):
+        pnpm_custom = str(config_mgr.config.npm_settings.get("pnpm_path", "")).strip()
+        if pnpm_custom and os.path.exists(pnpm_custom):
+            return pnpm_custom
+
+    # 2. Built-in / Persistent bin
+    exe_name = "pnpm.exe" if sys.platform == "win32" else "pnpm"
+    cmd_name = "pnpm.cmd" if sys.platform == "win32" else "pnpm"
+    for cand in [get_app_root() / "bin" / exe_name, get_app_root() / "bin" / cmd_name, get_persistent_root() / "bin" / exe_name, get_persistent_root() / "bin" / cmd_name]:
+        if cand.exists():
+            return str(cand)
+
+    # 3. System PATH
+    for name in ["pnpm.exe", "pnpm.cmd", "pnpm"]:
+        sys_pnpm = shutil.which(name)
+        if sys_pnpm:
+            return sys_pnpm
+
+    # 4. Common Windows fallback locations
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            p = os.path.join(local_app, "pnpm", "pnpm.exe")
+            if os.path.exists(p):
+                return p
+        app_data = os.environ.get("APPDATA", "")
+        if app_data:
+            p = os.path.join(app_data, "npm", "pnpm.cmd")
+            if os.path.exists(p):
+                return p
+
+    return "pnpm"
+
+
+def is_pnpm_installed(config_mgr=None) -> bool:
+    """Check whether a working pnpm binary is available on the machine."""
+    path = get_pnpm_path(config_mgr)
+    if path and path != "pnpm" and os.path.exists(path):
+        return True
+    return bool(shutil.which("pnpm") or shutil.which("pnpm.cmd") or shutil.which("pnpm.exe"))
 
 
 def get_user_site_packages(py_exe: str) -> str:
@@ -472,5 +591,33 @@ def get_user_site_packages(py_exe: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def extract_json_from_output(text: str):
+    """
+    Robustly extract and parse a JSON object or array from a command output string
+    that might be surrounded by warnings, banners, or log messages (e.g. from pnpm/npm).
+    Uses Python's json.JSONDecoder.raw_decode to find valid JSON starting at any bracket.
+    """
+    if not text:
+        return None
+    cleaned = text.strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(cleaned):
+        if ch in ('[', '{'):
+            try:
+                obj, _ = decoder.raw_decode(cleaned, i)
+                if isinstance(obj, (dict, list)):
+                    return obj
+            except Exception:
+                continue
+    return None
+
+
 
 

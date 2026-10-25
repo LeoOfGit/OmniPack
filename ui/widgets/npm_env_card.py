@@ -51,7 +51,7 @@ class NpmEnvCard(BaseEnvCard):
         self.runtime_up_btn = QPushButton("Nd")
         self.runtime_up_btn.setObjectName("EnvRuntimeUpdateBtn")
         self.runtime_up_btn.setToolTip("Update Node.js runtime")
-        self.runtime_up_btn.clicked.connect(lambda: self.runtime_update_requested.emit(self.env.path))
+        self.runtime_up_btn.clicked.connect(self._on_runtime_btn_clicked)
         self.h_layout.addWidget(self.runtime_up_btn)
 
         self.up_all_btn = QPushButton("⇧")
@@ -67,6 +67,10 @@ class NpmEnvCard(BaseEnvCard):
         self.h_layout.addWidget(self.add_pkg_btn)
 
         self.update_ui()
+
+    def _on_runtime_btn_clicked(self):
+        if not self.runtime_up_btn.menu():
+            self.runtime_update_requested.emit(self.env.path)
 
     def _on_add_package_clicked(self):
         dialog = AddPackageDialog('npm', self)
@@ -130,34 +134,67 @@ class NpmEnvCard(BaseEnvCard):
         pkg_count = len(real_pkgs) if getattr(self.env, "is_scanned", False) else "?"
         outdated_count = sum(1 for p in real_pkgs if p.has_update) if getattr(self.env, "is_scanned", False) else 0
 
-        self.count_lbl.setText(f"{pkg_count} pkgs")
-
-        if outdated_count > 0:
-            self.badge_lbl.setText(f"⬆ {outdated_count}")
-            self.badge_lbl.setVisible(True)
-            self.up_all_btn.setVisible(True)
-        else:
+        if getattr(self.env, "is_broken", False):
+            self.count_lbl.setText("⚠️ Damaged")
+            self.count_lbl.setStyleSheet("color: #F44336; font-weight: bold;")
+            self.count_lbl.setToolTip(f"Node.js damaged: {getattr(self.env, 'broken_reason', '')}\nClick the Nd button on the right to repair/install")
             self.badge_lbl.setVisible(False)
             self.up_all_btn.setVisible(False)
+            self.add_pkg_btn.setEnabled(False)
 
-        if runtime_has_major:
+            self.runtime_up_btn.setText("Nd")
+            self.runtime_up_btn.setMenu(None)
             self.runtime_up_btn.setVisible(True)
-            self.runtime_up_btn.setToolTip(
-                f"Upgrade Node.js major version: {runtime_ver} → {runtime_major_latest}\n"
-                "Major version upgrades may introduce breaking changes."
-            )
-            self.runtime_up_btn.setStyleSheet(
-                "QPushButton { color: #FFB74D; border: 1px solid #FFB74D; }"
-                "QPushButton:hover { background: rgba(255, 183, 77, 0.15); }"
-            )
-        elif runtime_has_update:
-            self.runtime_up_btn.setVisible(True)
-            self.runtime_up_btn.setStyleSheet("")
-            self.runtime_up_btn.setToolTip(f"Update Node.js runtime: {runtime_ver} -> {runtime_latest}")
+            self.runtime_up_btn.setStyleSheet("color: #F44336; font-weight: bold; border: 1px solid #F44336;")
+            self.runtime_up_btn.setToolTip("Install/Repair Node.js runtime")
         else:
-            self.runtime_up_btn.setVisible(False)
-            self.runtime_up_btn.setStyleSheet("")
-            self.runtime_up_btn.setToolTip("Node.js runtime is up to date")
+            self.count_lbl.setText(f"{pkg_count} pkgs")
+            self.count_lbl.setStyleSheet("")
+            self.count_lbl.setToolTip("")
+            self.add_pkg_btn.setEnabled(True)
 
-        if self.is_expanded and getattr(self.env, "is_scanned", False):
+            if outdated_count > 0:
+                self.badge_lbl.setText(f"⬆ {outdated_count}")
+                self.badge_lbl.setVisible(True)
+                self.up_all_btn.setVisible(True)
+            else:
+                self.badge_lbl.setVisible(False)
+                self.up_all_btn.setVisible(False)
+
+            self.runtime_up_btn.setMenu(None)
+
+            if runtime_has_major:
+                self.runtime_up_btn.setText("Nd ▾")
+                self.runtime_up_btn.setVisible(True)
+                self.runtime_up_btn.setToolTip(
+                    f"Upgrade Node.js major version: {runtime_ver} → {runtime_major_latest}\n"
+                    "Major version upgrades may introduce breaking changes."
+                )
+                self.runtime_up_btn.setStyleSheet(
+                    "QPushButton { color: #FFB74D; border: 1px solid #FFB74D; }"
+                    "QPushButton:hover { background: rgba(255, 183, 77, 0.15); }"
+                )
+                
+                from PySide6.QtWidgets import QMenu
+                menu = QMenu(self.runtime_up_btn)
+                
+                action_update_only = menu.addAction("仅升级版本 (Update version only)")
+                action_update_only.triggered.connect(lambda: self.runtime_update_requested.emit(self.env.path))
+                
+                action_update_rebuild = menu.addAction("升级版本 + 重建 (Update version + npm rebuild)")
+                action_update_rebuild.triggered.connect(lambda: self.runtime_update_with_rebuild_requested.emit(self.env.path))
+                
+                self.runtime_up_btn.setMenu(menu)
+                
+            elif runtime_has_update:
+                self.runtime_up_btn.setText("Nd")
+                self.runtime_up_btn.setVisible(True)
+                self.runtime_up_btn.setStyleSheet("")
+                self.runtime_up_btn.setToolTip(f"Update Node.js runtime: {runtime_ver} -> {runtime_latest}")
+            else:
+                self.runtime_up_btn.setVisible(False)
+                self.runtime_up_btn.setStyleSheet("")
+                self.runtime_up_btn.setToolTip("Node.js runtime is up to date")
+
+        if self.is_expanded and getattr(self.env, "is_scanned", False) and not getattr(self.env, "is_broken", False):
             self._start_lazy_load()

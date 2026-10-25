@@ -27,7 +27,7 @@ class WingetTaskWorker(QThread):
 
     def _resolve_winget(self) -> str:
         custom = str(self.kwargs.get("winget_path", "") or "").strip()
-        if custom:
+        if custom and os.path.exists(custom):
             return custom
         return find_winget_executable() or "winget"
 
@@ -46,6 +46,12 @@ class WingetTaskWorker(QThread):
         try:
             if self.task_name == "enable-proxy":
                 cmd = [self._resolve_winget(), "settings", "--enable", "ProxyCommandLineOptions"]
+                result = self._run(cmd)
+                error = "" if result.returncode == 0 else ((result.stderr or result.stdout or "").strip() or "winget settings --enable failed")
+                self.finished_task.emit(self.task_name, result.stdout or result.stderr, error)
+                return
+            if self.task_name == "enable-local-manifest":
+                cmd = [self._resolve_winget(), "settings", "--enable", "LocalManifestFiles"]
                 result = self._run(cmd)
                 error = "" if result.returncode == 0 else ((result.stderr or result.stdout or "").strip() or "winget settings --enable failed")
                 self.finished_task.emit(self.task_name, result.stdout or result.stderr, error)

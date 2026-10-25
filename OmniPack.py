@@ -73,6 +73,10 @@ def run_main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--de-elevate":
+        from core.de_elevate import execute_unelevated
+        sys.exit(execute_unelevated(sys.argv[2:]))
+
     hide_console()
 
     # Default to elevation only for unfrozen Windows source runs.

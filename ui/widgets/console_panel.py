@@ -22,6 +22,11 @@ class LogTextEdit(QTextEdit):
     success_color = Property(str, fget=lambda s: s._get_prop("success_color"), fset=lambda s, v: s._set_prop("success_color", v))
     error_color = Property(str, fget=lambda s: s._get_prop("error_color"), fset=lambda s, v: s._set_prop("error_color", v))
     divider_color = Property(str, fget=lambda s: s._get_prop("divider_color"), fset=lambda s, v: s._set_prop("divider_color", v))
+    user_color = Property(str, fget=lambda s: s._get_prop("user_color"), fset=lambda s, v: s._set_prop("user_color", v))
+    info_color = Property(str, fget=lambda s: s._get_prop("info_color"), fset=lambda s, v: s._set_prop("info_color", v))
+    warning_color = Property(str, fget=lambda s: s._get_prop("warning_color"), fset=lambda s, v: s._set_prop("warning_color", v))
+    trace_color = Property(str, fget=lambda s: s._get_prop("trace_color"), fset=lambda s, v: s._set_prop("trace_color", v))
+    debug_color = Property(str, fget=lambda s: s._get_prop("debug_color"), fset=lambda s, v: s._set_prop("debug_color", v))
 
 
 
@@ -89,7 +94,7 @@ class ConsolePanel(QFrame):
     def _refresh_colors(self):
         """Fetch color tokens from QSS properties."""
         # Mapping between tag and QSS property name
-        tags = ["system", "cmd", "stdout", "stderr", "success", "error", "divider"]
+        tags = ["system", "cmd", "stdout", "stderr", "success", "error", "divider", "user", "info", "warning", "trace", "debug"]
         for tag in tags:
             prop_name = f"{tag}_color"
             color_val = self.text_edit.property(prop_name)
@@ -100,7 +105,8 @@ class ConsolePanel(QFrame):
                 # Fallbacks if properties not yet applied
                 fallbacks = {
                     "system": "#6CB4EE", "cmd": "#56D6C2", "stdout": "#D4D4D4",
-                    "stderr": "#E8A838", "success": "#6BCB77", "error": "#FF6B6B", "divider": "#555555"
+                    "stderr": "#E8A838", "success": "#6BCB77", "error": "#FF6B6B", "divider": "#555555",
+                    "user": "#81C784", "info": "#64B5F6", "warning": "#FFB74D", "trace": "#BA68C8", "debug": "#4DD0E1"
                 }
                 self._colors[tag] = QColor(fallbacks.get(tag, "#ffffff"))
 

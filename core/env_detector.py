@@ -76,12 +76,6 @@ def resolve_python_env(input_path: str) -> Tuple[Optional[str], Optional[str]]:
 
     return None, None
 
-def get_user_node_modules() -> Optional[Path]:
-    """Returns the path to the user-specific global node_modules directory if it exists."""
-    user_home = Path.home()
-    node_modules = user_home / "node_modules"
-    return node_modules if node_modules.exists() else None
-
 
 def describe_npm_env(resolved_path: str, suggested_name: str = "") -> Tuple[str, str]:
     """
@@ -95,11 +89,6 @@ def describe_npm_env(resolved_path: str, suggested_name: str = "") -> Tuple[str,
         return "project", normalized_name
 
     path_key = os.path.normcase(os.path.normpath(str(path)))
-    user_modules = get_user_node_modules()
-    if user_modules:
-        user_modules_key = os.path.normcase(os.path.normpath(str(user_modules)))
-        if path_key == user_modules_key:
-            return "user_home_modules", "User Home node_modules"
 
     if os.name == "nt":
         appdata_modules = Path(os.path.expandvars(r"%APPDATA%")) / "npm" / "node_modules"
@@ -119,16 +108,7 @@ def resolve_npm_env(input_path: str) -> Tuple[Optional[str], Optional[str]]:
     if not path.exists():
         return None, None
         
-    # Check for User-Level Global node_modules
-    user_modules = get_user_node_modules()
-    if user_modules:
-        try:
-            relative = path.relative_to(user_modules)
-            if relative.parts:
-                package_name = relative.parts[0]
-                return str(path), f"UserGlobal_{package_name}"
-        except ValueError:
-            pass
+
 
     # If user selected a file (e.g., package.json)
     if path.is_file():

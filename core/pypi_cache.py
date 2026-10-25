@@ -267,7 +267,7 @@ def ensure_cache_exists() -> dict:
         _set_in_memory(payload)
         return payload
 
-    # 检查打包进 exe 的完整缓存（800K+ 包），优先于种子文件
+    # Check for the complete cache (800K+ packages) packed into the exe, prioritizing the seed file
     bundled_cache = get_app_root() / CACHE_FILENAME
     seed_payload = _read_payload(bundled_cache)
     if seed_payload is not None:

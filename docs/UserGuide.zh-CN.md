@@ -12,10 +12,33 @@
 
 ## 目录
 1. [界面布局全解析](#1-界面布局全解析)
+   - 1.1 [顶层工具栏 (Global Toolbar)](#11-顶层工具栏-global-toolbar)
+   - 1.2 [环境主体卡片 (Env Canvas)](#12-环境主体卡片-env-canvas)
+   - 1.3 [集成伪终端与控制台](#13-集成伪终端与控制台-integrated-pty-terminal--live-console)
+   - 1.4 [自适应任务监控浮动面板 (TaskMonitorWidget)](#14-自适应任务监控浮动面板-taskmonitorwidget)
+   - 1.5 [状态栏反馈 (Status Bar)](#15-状态栏反馈-status-bar)
+   - 1.6 [全局文本与包详情复制](#16-全局文本与包详情复制)
 2. [环境管理 (Environments)](#2-环境管理)
+   - 2.1 [统一导入流程 (Unified Intake)](#21-统一导入流程-unified-intake)
+   - 2.2 [环境操作说明](#22-环境操作说明)
+   - 2.3 [虚拟环境破损诊断与一键修复向导 (EnvRepairDialog)](#23-虚拟环境破损诊断与一键修复向导-envrepairdialog)
 3. [Python (uv/pip) 深度管理](#3-python-uvpip-深度管理)
-4. [Node.js (npm) 项目管理](#4-nodejs-npm-项目管理)
+   - 3.1 [虚拟环境一键升级 (Venv Upgrade)](#31-虚拟环境一键升级-venv-upgrade)
+   - 3.2 [用户目录与系统环境双轨隔离 (User Site-Packages)](#32-用户目录与系统环境双轨隔离-user-site-packages)
+   - 3.3 [依赖约束智能拦截与安全升级](#33-依赖约束智能拦截与安全升级-constraint-aware-updates)
+   - 3.4 [源码宿主运行环境自保护 (Self-Hosting Guard)](#34-源码宿主运行环境自保护-self-hosting-guard)
+   - 3.5 [Python Wheel 批量离线下载与 URL 导出](#35-python-wheel-批量离线下载与-url-导出)
+4. [Node.js (npm/pnpm) 现代包管理](#4-nodejs-npmpnpm-现代包管理)
+   - 4.1 [pnpm 现代化后端接入与全局包混合纳管](#41-pnpm-现代化后端接入与全局包混合纳管)
+   - 4.2 [SemVer 2.0.0 规范比对与全渠道 (Dist-Tags) 动态感知](#42-semver-200-规范比对与全渠道-dist-tags-动态感知)
+   - 4.3 [项目深度溯源与在线搜索](#43-项目深度溯源与在线搜索)
+   - 4.4 [Node.js 运行时补丁更新](#44-nodejs-运行时补丁更新)
 5. [WinGet 系统包管理 (Windows 特有)](#5-winget-系统包管理-windows-特有)
+   - 5.1 [统一的应用环境与 Scope 智能标记](#51-统一的应用环境与-scope-智能标记-unified-environment--scope-badging)
+   - 5.2 [UWP 备置应用离线感知与重注册](#52-uwp-备置应用离线感知与重注册-uwp-provisioned-sync--registration)
+   - 5.3 [精准管理与锁定更新](#53-精准管理与锁定更新-full-actions--pinning)
+   - 5.4 [管理员权限下用户级程序卸载双层保障 (De-elevation & Native Uninstaller)](#54-管理员权限下用户级程序卸载双层保障-de-elevation--native-uninstaller)
+   - 5.5 [WinGet 批量更新并发预下载流水线 (Concurrent Pre-Download)](#55-winget-批量更新并发预下载流水线-concurrent-pre-download)
 6. [设置中心 (Settings Center)](#6-设置中心)
 7. [高级配置与环境变量参考](#7-高级配置与环境变量参考)
 8. [常见问题解答 (FAQ)](#8-常见问题解答-faq)
@@ -61,7 +84,14 @@ OmniPack 的主界面经过精心设计，分为四个核心交互区域。
   - 如果您在设置中将模式切换为只读模拟控制台，它将作为安全保底存在，被动地以富文本日志形式展示命令的 `stdout` 与 `stderr`，且提供基于正则表达式的 ANSI 字符剔除过滤。
   - 右键支持“清空控制台”、“复制选区”以及“打开日志文件所在目录”等通用功能。
 
-### 1.4 状态栏反馈 (Status Bar)
+### 1.4 自适应任务监控浮动面板 (TaskMonitorWidget)
+常驻于右侧控制台与终端之间的智能进度仪表盘，具备动态自适应与精细化状态追踪能力：
+- **自适应宽/窄屏布局**：根据可用宽度无感切换形态。在宽屏状态下采用 34px 高度的极简单行横向排版；在窄屏状态下自动扩展为 72px 双行详情布局，任务触发时自动分配高度（`_ensure_task_monitor_visible`），无需人工拖拽。
+- **全流程多步骤状态流**：针对 Python/Node.js/WinGet 运行时下载部署等复合任务，提供清晰的四步流转指示（如：`获取源 -> 下载包 -> 校验签名 -> 系统安装`）。
+- **实时传输指标监控**：精确度量已下载字节数与总大小、瞬时下载速率（如 `12.5 MB/s`）、剩余完成时间（ETA）与百分比进度条。
+- **Escape 直达官网**：当网络受阻或需要查验版本时，浮窗右侧提供直接跳转至官方 Release 发布页的快捷按钮。
+
+### 1.5 状态栏反馈 (Status Bar)
 位于窗口最底部，提供实时的统计与全局功能入口。
 - **左侧统计区**：`Envs: {n} | Packages: {m} ( {u} Outdated )`。实时反映当前扫描出的环境总数、包总数及待更新统计。
 - **中间状态区**：显示当前正在执行的操作（如 "Ready", "Scanning...", "Installing..."）。
@@ -69,7 +99,7 @@ OmniPack 的主界面经过精心设计，分为四个核心交互区域。
     - **Python / Node.js / WinGet 按钮**：用于在不同的包管理面板之间快速切换（WinGet 面板仅在 Windows 系统下可见）。
     - **💡 Guide 按钮**：点击即可弹出本用户指南窗口。
 
-### 1.5 全局文本可复制与包详情一键复制
+### 1.6 全局文本与包详情复制
 为了方便开发者排查问题和导出数据，主程序在交互细节上做了如下优化：
 - **对话框文本可复制**：全局注入了事件过滤器。现在无论是提示升级、出错警告还是确认框，所有的 `QMessageBox` 和 `QDialog` 的提示标签文本均支持鼠标选择和键盘复制（Ctrl+C），便于复制具体的报错和路径信息。
 - **包配置一键复制**：双击包卡片打开的包配置/安装详情对话框中，新增了 **“Copy Details”** 按钮。点击即可一键将当前包的名称、ID、源、已安装版本、最新可用版本和安装路径导出为格式化的文本到剪贴板。
@@ -172,16 +202,29 @@ OmniPack 内置了**目录监听引擎 (File System Watcher)**，无需任何配
 
 ![版本限制可视化](./resources/VersionLimits.png)
 
+### 3.4 源码宿主运行环境自保护 (Self-Hosting Guard)
+在以源码方式开发、调试或运行 OmniPack 时，主程序进程本身正由宿主 Python 虚拟环境驱动，其解释器与核心依赖（如 `PySide6`、`pywinpty`）会被 Windows 操作系统进行强行文件锁死（File Lock）。
+- **宿主卡片标识**：OmniPack 通过 `is_self_hosting_env` 精确比对当前进程的 `sys.prefix` 与 `sys.executable`，并在该环境卡片上展示蓝色的 **`[当前宿主]`** 徽章。
+- **文件锁崩溃拦截**：当您尝试在宿主环境中卸载、升级当前正在使用的 GUI 库或升级主解释器时，系统会自动拦截并弹出严谨的风险提示，警告可能诱发的 `WinError 32 / WinError 5` 进程死锁风险，并给出退出后执行外部升级脚本的安全建议。在打包后的独立客户端（Frozen）下，该防护机制会自动安全旁路。
+
+### 3.5 Python Wheel 批量离线下载与 URL 导出
+针对离线部署、内网环境构建或网络分发场景，OmniPack 提供了深度的 Wheel 二进制包处理能力：
+- **批量下载 Wheels (`Download Wheels`)**：右键点击虚拟环境卡片菜单，选择“下载更新包 Wheels”，即可指定本地目录，利用 `DownloadWheelsWorker` 将当前所有勾选或可更新的包批量下载为 `.whl` 文件。
+- **批量导出 Wheel 直链 (`Export Wheel URLs`)**：结合 PyPI JSON API 与镜像源 Simple 索引，智能解析适配当前平台与 Python 版本的 `.whl` 下载直链，一键导出为文本列表（`.txt`），便于交由离线下载机或内网镜像服务使用。
+
 ---
 
-## 4. Node.js (npm) 项目管理
+## 4. Node.js (npm/pnpm) 现代包管理
 
 ### 4.1 项目深度溯源
 当您向 OmniPack 提供一个含有 Node.js 模块的任意深层文件夹时，它能自动确定真正的项目根目录，并精准展示出本地安装的模块版本。
 
 
-### 4.2 在线搜索npm包
-- **在线搜索**：从npm源搜索包，支持模糊匹配。
+### 4.2 在线搜索与添加包 (Search & Add Package)
+- **多源模糊搜索**：点击环境卡片的 `+` 按钮，弹出专用的搜索与添加对话框。支持从 npm 在线源、本地 PyPI 离线缓存或 WinGet 源中模糊检索匹配的依赖包。
+- **轻量原生委托与极速交互**：列表采用原生 `PackageItemDelegate` 数据驱动渲染，鼠标在任意区域单击即可即时回显并锁定该项；支持直接**双击列表项**或按下键盘 **Enter 回车键**快速步入标签配置与安装流水线，交互丝滑毫无死角。
+- **智能防抖与精确匹配**：内置 500ms 动态防抖与竞态序号隔离，点选时自动打断后台重复轮询；当输入关键词精确命中结果中的某一项时，系统将自动选中并高亮该条目。
+
 
 ![添加 NPM 包](../resources/SearchNodejs.png)
 
@@ -231,6 +274,23 @@ OmniPack 将 NPM 的 `Dist-Tags` 机制进行了 GUI 封装。
   - **包架构后缀追加**：包名后会自动追加智能抓取到的架构信息（如 `(x64)`、`(x86)`、`(arm64)` 等），以防不同架构的同名应用在 UI 中发生混淆。
   - **应用类型标记**：包详细配置框和卡片上会根据包 ID 特征清晰显示该应用的来源是 `[Win32]` (经典注册表安装) 还是 `[MSIX]` (现代应用包)。
 
+### 5.4 管理员权限下用户级程序卸载双层保障 (De-elevation & Native Uninstaller)
+为了保障全局管理特权，OmniPack 默认以系统管理员身份启动。然而 WinGet 1.29+ 版本引入了安全限制机制：**当处于管理员权限上下文时，直接调用 `winget uninstall` 卸载用户级（User Scope）应用程序会被系统抛出错误 `0x8A15007D` 强行阻断**。
+为了让用户既能享受免除 UAC 弹窗的丝滑体验，又能无障碍且彻底地卸载任意用户级应用，OmniPack 构建了**双层保障体系**：
+- **一级保障：ARP 注册表原生卸载器直接调度（官方清理）**：
+  - 深度检索 `HKLM` 与 `HKCU` 下 64/32 位注册表卸载键值，精准获取厂商官方卸载可执行文件（`UninstallString` / `QuietUninstallString`）。
+  - 若为 MSI 安装包，自动重构为 `MsiExec.exe /X {GUID}`；若为静默模式，自动按厂商标准补齐 `/SILENT`、`/S`、`/qb` 等静默参数。
+  - 通过跨平台命令渲染器包裹 `start "" /wait` 同步等待执行完毕，**真正调用官方卸载逻辑，彻底清理磁盘程序文件、快捷方式与注册表，杜绝残留垃圾**。
+- **二级保障：Windows 令牌降权执行兜底 (`core/de_elevate.py`)**：
+  - 针对便携版应用（Portable）或无注册表卸载器条目的纯清单包，自动激活底层降权模块。
+  - 通过 `advapi32.GetTokenInformation` + `TokenLinkedToken` 获取当前 Windows 会话关联的 Medium Integrity 标准用户主令牌（或从 `explorer.exe` 桌面进程中提取），调用 `CreateProcessWithTokenW` 以标准普通用户身份无障碍启动 `winget uninstall`，完美绕过 WinGet 的提权拦截。
+- **UWP/MSIX 卸载重构**：针对 `MSIX\...` 现代商店应用，自动转译为 PowerShell 原生 `Get-AppxPackage | Remove-AppxPackage` 流水线执行，保障卸载顺利达成。
+
+### 5.5 WinGet 批量更新并发预下载流水线 (Concurrent Pre-Download)
+以往 WinGet 在批量升级数十个应用程序时，受限于官方 CLI 的单线程设计，必须按顺序一个接一个地执行“下载 -> 校验 -> 安装”，一旦某个包遭遇网络抖动超时，整个批量更新进程就会卡死中断。
+- **多线程并发预下载 (`WingetConcurrentDownloadWorker`)**：当您点击“批量更新”时，OmniPack 会首先启动基于线程池的并发预下载流水线，多线程并行向微软 CDN 与 GitHub 拉取待更新应用的完整安装包与清单文件。
+- **本地清单离线批量部署**：自动从下载目录中嗅探定位 `<pkg_id>.installer.yaml` 安装清单，并在终端中直接以 `--manifest <path>` 本地清单模式顺序安装，将原本长达数十分钟的下载等待大幅压缩，提升了批量更新的成功率与鲁棒性。
+
 ![Winget 管理主界面](../resources/Winget.png)
 
 ---
@@ -249,8 +309,10 @@ OmniPack 将 NPM 的 `Dist-Tags` 机制进行了 GUI 封装。
 ![镜像源设置](../resources/Settings-Sources.png)
 
 3.  **Backend (核心引擎与缓存)**：
-    *   **uv 路径管理**：手动指定或自动发现 `uv` 解释器。
+    *   **Python Backend (uv)**：支持手动配置 `uv` 路径、自动定位、在线版本检查升级，以及在缺失时**一键全自动安装 uv**（通过官方脚本或 GitHub Releases 静默安装）。
+    *   **Node Backend (pnpm)**：新增现代化前端包管理器选项卡，支持勾选“使用 pnpm 作为包管理器”、自定义路径、自动重置、在线检查更新（Check & Update）以及**一键安装 pnpm**。
     *   **PyPI Cache 同步**：提供可视化的同步日志流。支持在程序运行期间静默同步几千万条记录，并可以随时随时暂停或取消。
+    *   **异步系统源探测**：内嵌后台异步检测线程，打开设置页面时无感检测系统级 pip/npm/winget 镜像源，界面操作完全不卡顿。
 
 ![后端设置](../resources/Settings-Backend.png)
 
@@ -322,6 +384,12 @@ A: 完全可以！因为它是一个完整、真实的系统 Shell 伪终端（P
 
 **Q: 我在设置中修改了终端默认 Shell，为什么没有立即变化？**
 A: 终端的 Shell 调起以及模式的切换（模拟/真实终端）由于涉及到底层 PTY 进程与线程的销毁与重新实例化，因此需要您**重新启动 OmniPack** 才会正式生效。
+
+**Q: 为什么 OmniPack 能够以管理员身份卸载用户级（User Scope）的 WinGet 应用？**
+A: WinGet 官方出于安全策略在提权环境下直接执行 `winget uninstall` 会报错拦截。OmniPack 创新性地引入了“双层保障”：优先通过注册表深度解析官方原生卸载器（ARP Uninstaller）进行彻底卸载；若无注册表项，则使用 Windows 令牌降权机制（De-elevation）以标准用户身份拉起 WinGet 执行卸载，既保证了干净无残留，又消除了拦截报错。
+
+**Q: 全局 npm 环境中显示的 `[pnpm]` 是什么意思？**
+A: 这表示该全局工具（如 `pnpm`, `vue`, `vite` 等）是由 pnpm 全局安装的。OmniPack 实现了 npm 与 pnpm 全局包的混合统一纳管，并在卸载或更新时智能选择对应工具，您无需关心底层是由谁安装的。
 
 ---
 

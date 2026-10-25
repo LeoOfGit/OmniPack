@@ -15,6 +15,7 @@ from PySide6.QtCore import Signal
 from core.manager_base import PackageManager, Environment, Package
 from core.network_proxy import merge_env_for_command
 from core.npm_spec import extract_npm_package_name, has_explicit_tag
+from core.utils import extract_json_from_output
 from core.runtime_update import (
     build_node_runtime_update_command,
     build_node_runtime_update_command_nvm,
@@ -27,13 +28,152 @@ from core.source_profiles import NPM_OFFICIAL_REGISTRY
 from managers.base_worker import BaseCmdWorker
 
 CHANNEL_PATTERNS = {
-    "nightly": re.compile(r"[-.@]nightly|nightly[-.]?", re.IGNORECASE),
-    "preview": re.compile(r"[-.@]preview|preview[-.]?", re.IGNORECASE),
-    "beta":    re.compile(r"[-.@]beta|beta[-.]?",       re.IGNORECASE),
-    "canary":  re.compile(r"[-.@]canary|canary[-.]?",   re.IGNORECASE),
-    "next":    re.compile(r"[-.@]next(?!\w)|next[-.]?",  re.IGNORECASE),
-    "rc":      re.compile(r"[-.@]rc\d*|rc[-.]?",        re.IGNORECASE),
+    "alpha":        re.compile(r"[-.@]alpha(?:[-.]?\d+)?(?!\w)", re.IGNORECASE),
+    "beta":         re.compile(r"[-.@]beta(?:[-.]?\d+)?(?!\w)",  re.IGNORECASE),
+    "rc":           re.compile(r"[-.@]rc(?:[-.]?\d+)?(?!\w)",    re.IGNORECASE),
+    "canary":       re.compile(r"[-.@]canary(?:[-.]?\d+)?(?!\w)",re.IGNORECASE),
+    "next":         re.compile(r"[-.@]next(?!\w)",               re.IGNORECASE),
+    "nightly":      re.compile(r"[-.@]nightly(?:[-.]?\d+)?(?!\w)", re.IGNORECASE),
+    "preview":      re.compile(r"[-.@]preview(?:[-.]?\d+)?(?!\w)", re.IGNORECASE),
+    "dev":          re.compile(r"[-.@]dev(?:[-.]?\d+)?(?!\w)",   re.IGNORECASE),
+    "insiders":     re.compile(r"[-.@]insiders(?:[-.]?\d+)?(?!\w)", re.IGNORECASE),
+    "experimental": re.compile(r"[-.@]exp(?:erimental)?(?:[-.]?\d+)?(?!\w)", re.IGNORECASE),
 }
+
+def parse_semver(v: str) -> tuple[tuple[int, int, int], tuple]:
+    """
+    Parse a version string into ((major, minor, patch), prerelease_tuple).
+    Follows SemVer 2.0.0 rules:
+    - Normal versions: 1.2.3 -> ((1, 2, 3), (1,))
+    - Prerelease: 1.2.3-alpha.1 -> ((1, 2, 3), (0, ...))
+    - Normal version is greater than its prerelease (1.2.3 > 1.2.3-alpha.1)
+    """
+    if not v:
+        return ((0, 0, 0), (0, ()))
+
+    clean_v = str(v).strip().lstrip("vV")
+    clean_v = clean_v.split("+", 1)[0]
+
+    # Convert dot-separated prereleases like 0.164.0.alpha.11 -> 0.164.0-alpha.11
+    m_dot = re.match(r"^(\d+\.\d+\.\d+)\.([a-zA-Z].*)$", clean_v)
+    if m_dot:
+        clean_v = f"{m_dot.group(1)}-{m_dot.group(2)}"
+
+    parts = clean_v.split("-", 1)
+    release_part = parts[0]
+    prerelease_part = parts[1] if len(parts) > 1 else None
+
+    rel_nums = [int(x) for x in re.findall(r"\d+", release_part)]
+    while len(rel_nums) < 3:
+        rel_nums.append(0)
+    core = (rel_nums[0], rel_nums[1], rel_nums[2])
+
+    if prerelease_part is None:
+        # Final release ranks higher than any prerelease for the same core
+        return (core, (1,))
+
+    pre_tokens = re.split(r"[.-]", prerelease_part)
+    parsed_pre = []
+    for token in pre_tokens:
+        if not token:
+            continue
+        if token.isdigit():
+            parsed_pre.append((0, int(token)))
+        else:
+            m = re.match(r"^([a-zA-Z]+)(\d+)$", token)
+            if m:
+                parsed_pre.append((1, m.group(1).lower()))
+                parsed_pre.append((0, int(m.group(2))))
+            else:
+                parsed_pre.append((1, token.lower()))
+
+    return (core, (0, tuple(parsed_pre)))
+
+def semver_compare(v1: str, v2: str) -> int:
+    """
+    Compare two version strings according to SemVer rules.
+    Returns:
+       1 if v1 > v2
+      -1 if v1 < v2
+       0 if v1 == v2
+    """
+    if v1 == v2:
+        return 0
+    t1 = parse_semver(v1)
+    t2 = parse_semver(v2)
+    if t1 < t2:
+        return -1
+    elif t1 > t2:
+        return 1
+    return 0
+
+def is_newer_semver(candidate: str, current: str) -> bool:
+    if not candidate or not current:
+        return False
+    return semver_compare(candidate, current) > 0
+
+def detect_channel(version: str, dist_tags: Optional[dict[str, str]] = None) -> str:
+    """
+    Detect version channel (Tag) from version string and optional dist-tags.
+    
+    1. If dist_tags is provided, check if any tag exactly matches the version string.
+    2. Match known prerelease keywords (alpha, beta, rc, next, canary, etc.).
+    3. If none matched, attempt to parse generic SemVer prerelease identifier.
+    4. If the candidate tag exists in dist_tags, prioritize that exact tag key.
+    5. Fallback to 'latest' if no prerelease identifier is present.
+    """
+    if not version:
+        return "latest"
+
+    ver_str = str(version).strip()
+
+    # 1. Exact match with dist_tags values
+    if isinstance(dist_tags, dict) and dist_tags:
+        exact_matches = [t for t, v in dist_tags.items() if str(v).strip() == ver_str]
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        elif len(exact_matches) > 1:
+            # If multiple tags point to the exact same version
+            has_pre = bool(re.search(r"[-.](?:alpha|beta|rc|canary|next|dev|preview|insiders|nightly|exp)", ver_str, re.I))
+            if has_pre:
+                non_latest = [t for t in exact_matches if t != "latest"]
+                if non_latest:
+                    return non_latest[0]
+            return "latest" if "latest" in exact_matches else exact_matches[0]
+
+    # 2. Match known prerelease channel patterns
+    for channel, pattern in CHANNEL_PATTERNS.items():
+        if pattern.search(ver_str):
+            if isinstance(dist_tags, dict) and dist_tags:
+                # If dist_tags has a case-insensitive match for this tag
+                for tag_key in dist_tags.keys():
+                    if tag_key.lower() == channel.lower():
+                        return tag_key
+            return channel
+
+    # 3. Generic SemVer prerelease extraction (e.g. 1.0.0-customtag.1 or 1.0.0.customtag.1)
+    clean_v = ver_str.lstrip("vV").split("+", 1)[0]
+    prerelease_part = ""
+    if "-" in clean_v:
+        prerelease_part = clean_v.split("-", 1)[1]
+    else:
+        m_dot = re.match(r"^\d+\.\d+\.\d+\.([a-zA-Z].*)$", clean_v)
+        if m_dot:
+            prerelease_part = m_dot.group(1)
+
+    if prerelease_part:
+        # Extract the leading alphabetic tag name
+        m_tag = re.match(r"^([a-zA-Z][a-zA-Z0-9_-]*)", prerelease_part)
+        if m_tag:
+            cand = m_tag.group(1).lower()
+            if isinstance(dist_tags, dict) and dist_tags:
+                for tag_key in dist_tags.keys():
+                    if tag_key.lower() == cand:
+                        return tag_key
+            return cand
+
+    return "latest"
+
 def resolve_npm_registry_url(config_mgr) -> Optional[str]:
     settings = getattr(config_mgr.config, "npm_settings", {}) or {}
     mode = str(settings.get("source_mode", "system")).strip().lower()
@@ -45,14 +185,63 @@ def resolve_npm_registry_url(config_mgr) -> Optional[str]:
             return url
     return None
 
-def detect_channel(version: str) -> str:
-    """Detect version channel from version string."""
-    if not version:
-        return "latest"
-    for channel, pattern in CHANNEL_PATTERNS.items():
-        if pattern.search(version):
-            return channel
-    return "latest"
+def fetch_npm_dist_tags(pkg_name: str, registry_url: Optional[str] = None, proxy_settings=None) -> Optional[dict]:
+    """
+    Fetch npm dist-tags directly from registry HTTP API with proxy support.
+    Returns dict of tags to versions or None if failed.
+    """
+    import urllib.request
+    import urllib.parse
+    import ssl
+
+    registry = str(registry_url or "https://registry.npmjs.org").strip().rstrip("/")
+    quoted_pkg = urllib.parse.quote(pkg_name, safe="@")
+    urls = [
+        f"{registry}/-/package/{quoted_pkg}/dist-tags",
+        f"{registry}/{quoted_pkg}",
+    ]
+
+    handlers = []
+    if proxy_settings and proxy_settings.get("enabled"):
+        targets = proxy_settings.get("targets", {})
+        if targets.get("npm", True):
+            http_proxy = proxy_settings.get("http_proxy", "")
+            https_proxy = proxy_settings.get("https_proxy", "") or http_proxy
+            proxies = {}
+            if http_proxy:
+                proxies["http"] = http_proxy
+            if https_proxy:
+                proxies["https"] = https_proxy
+            if proxies:
+                handlers.append(urllib.request.ProxyHandler(proxies))
+
+    ctx = ssl.create_default_context()
+    if proxy_settings and proxy_settings.get("insecure"):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+    handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "OmniPack",
+    }
+
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with opener.open(req, timeout=5) as resp:
+                if resp.status == 200:
+                    raw = resp.read().decode("utf-8")
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict):
+                        if "dist-tags" in payload and isinstance(payload["dist-tags"], dict):
+                            return payload["dist-tags"]
+                        if payload and all(isinstance(v, str) for v in payload.values()):
+                            return payload
+        except Exception:
+            continue
+    return None
 
 class NpmBaseHelper:
     @staticmethod
@@ -159,6 +348,14 @@ class NpmBaseHelper:
         return None
 
     @classmethod
+    def find_pnpm(cls, config_mgr=None) -> Optional[str]:
+        from core.utils import get_pnpm_path
+        path = get_pnpm_path(config_mgr)
+        if path and (path != "pnpm" or shutil.which("pnpm") or shutil.which("pnpm.cmd") or shutil.which("pnpm.exe")):
+            return path
+        return None
+
+    @classmethod
     def _probe_npm_output(cls, npm_path: str, args: list[str]) -> str:
         """Run a lightweight npm probe command and return stdout text."""
         try:
@@ -194,8 +391,7 @@ class NpmBaseHelper:
                 seen.add(norm_path)
                 discovered.append(os.path.normpath(path))
 
-        home = os.path.expanduser("~")
-        _add_if_exists(os.path.join(home, "node_modules"))
+
 
         prefix_global, global_root = cls.get_global_prefix_and_root()
         if prefix_global:
@@ -242,9 +438,10 @@ class NpmScanWorker(BaseCmdWorker):
                             pkg_json_path = os.path.join(scoped_pkg_path, "package.json")
                             version = self._read_package_version(pkg_json_path)
                             if version:
+                                ch = detect_channel(version)
                                 meta = {
-                                    "channel": detect_channel(version),
-                                    "channels_available": ["latest"],
+                                    "channel": ch,
+                                    "channels_available": ["latest"] if ch == "latest" else ["latest", ch],
                                     "display_name": pkg_name,
                                     "description": ""
                                 }
@@ -259,9 +456,10 @@ class NpmScanWorker(BaseCmdWorker):
                     pkg_json_path = os.path.join(entry_path, "package.json")
                     version = self._read_package_version(pkg_json_path)
                     if version:
+                        ch = detect_channel(version)
                         meta = {
-                            "channel": detect_channel(version),
-                            "channels_available": ["latest"],
+                            "channel": ch,
+                            "channels_available": ["latest"] if ch == "latest" else ["latest", ch],
                             "display_name": entry,
                             "description": ""
                         }
@@ -293,8 +491,15 @@ class NpmScanWorker(BaseCmdWorker):
             npm_path = NpmBaseHelper.find_npm()
             if not npm_path:
                 self._log("Error: npm command not found. Please ensure Node.js is installed.", "error")
+                self.env.is_broken = True
+                self.env.broken_reason = "Node.js (npm) executable not found in PATH"
+                self.env.is_scanned = True
+                self.env_scanned.emit(self.env)
+                self._flush_logs()
                 return
 
+            self.env.is_broken = False
+            self.env.broken_reason = ""
             node_path = NpmBaseHelper.find_node(npm_path=npm_path)
             node_ver = ""
             if node_path:
@@ -364,18 +569,21 @@ class NpmScanWorker(BaseCmdWorker):
 
                 # npm list might return 1 if there are missing peer dependencies, but stdout still has valid JSON
                 if output:
-                    try:
-                        data = json.loads(output)
+                    data = extract_json_from_output(output)
+                    if data and isinstance(data, dict):
                         dependencies = data.get("dependencies", {})
                         for name, info in dependencies.items():
                             if isinstance(info, dict):
                                 version = info.get("version", "")
                                 if version:
+                                    ch = detect_channel(version)
                                     meta = {}
-                                    meta["channel"] = detect_channel(version)
-                                    meta["channels_available"] = ["latest"]
+                                    meta["channel"] = ch
+                                    meta["channels_available"] = ["latest"] if ch == "latest" else ["latest", ch]
                                     meta["display_name"] = name
                                     meta["description"] = ""
+                                    if is_global:
+                                        meta["package_manager"] = "npm"
 
                                     # Restore saved display names / descriptions if any
                                     if is_global and hasattr(self.config_mgr.config, "npm_apps"):
@@ -383,8 +591,17 @@ class NpmScanWorker(BaseCmdWorker):
                                         if saved_app:
                                             meta["display_name"] = saved_app.get("display_name", name)
                                             meta["description"] = saved_app.get("description", "")
-                                            meta["channel"] = saved_app.get("channel", meta["channel"])
-                                            meta["channels_available"] = saved_app.get("channels_available", ["latest"])
+                                            saved_ch = saved_app.get("channel")
+                                            # If saved_ch was mistakenly set to 'latest' while version is prerelease, retain detected prerelease tag
+                                            if saved_ch and not (saved_ch == "latest" and ch != "latest"):
+                                                meta["channel"] = saved_ch
+                                            channels_saved = list(saved_app.get("channels_available", ["latest"]))
+                                            if meta["channel"] not in channels_saved:
+                                                channels_saved.append(meta["channel"])
+                                            meta["channels_available"] = channels_saved
+                                            if "channel_versions" in saved_app:
+                                                meta["channel_versions"] = saved_app["channel_versions"]
+                                                meta["channel_versions_loaded"] = True
 
                                     pkgs.append(Package(
                                         name=name,
@@ -392,8 +609,63 @@ class NpmScanWorker(BaseCmdWorker):
                                         description=meta["description"],
                                         metadata=meta
                                     ))
-                    except json.JSONDecodeError as e:
-                        self._log(f"JSON parse failed: {e}", "error")
+
+                # If global environment, also scan packages installed via pnpm global
+                if is_global:
+                    pnpm_path = NpmBaseHelper.find_pnpm(self.config_mgr)
+                    if pnpm_path:
+                        try:
+                            pnpm_cmd = [pnpm_path, "list", "--depth=0", "--json", "-g"]
+                            pnpm_res = self._run_command(pnpm_cmd, cwd=cmd_cwd, capture_output=True, stream_stdout=False)
+                            pnpm_out = (pnpm_res.stdout or "").strip()
+                            pnpm_data = extract_json_from_output(pnpm_out)
+                            if pnpm_data:
+                                pnpm_entries = pnpm_data if isinstance(pnpm_data, list) else [pnpm_data]
+                                for entry in pnpm_entries:
+                                    if isinstance(entry, dict):
+                                        deps = entry.get("dependencies", {})
+                                        for name, info in deps.items():
+                                            if isinstance(info, dict):
+                                                version = info.get("version", "")
+                                                if version:
+                                                    existing = next((p for p in pkgs if p.name.lower() == name.lower()), None)
+                                                    if existing:
+                                                        existing.metadata["has_pnpm"] = True
+                                                        if not existing.metadata.get("package_manager"):
+                                                            existing.metadata["package_manager"] = "npm"
+                                                    else:
+                                                        ch = detect_channel(version)
+                                                        meta = {
+                                                            "channel": ch,
+                                                            "channels_available": ["latest"] if ch == "latest" else ["latest", ch],
+                                                            "display_name": name,
+                                                            "description": "",
+                                                            "package_manager": "pnpm",
+                                                        }
+                                                        if hasattr(self.config_mgr.config, "npm_apps"):
+                                                            saved_app = self.config_mgr.config.npm_apps.get(name)
+                                                            if saved_app:
+                                                                meta["display_name"] = saved_app.get("display_name", name)
+                                                                meta["description"] = saved_app.get("description", "")
+                                                                saved_ch = saved_app.get("channel")
+                                                                if saved_ch and not (saved_ch == "latest" and ch != "latest"):
+                                                                    meta["channel"] = saved_ch
+                                                                channels_saved = list(saved_app.get("channels_available", ["latest"]))
+                                                                if meta["channel"] not in channels_saved:
+                                                                    channels_saved.append(meta["channel"])
+                                                                meta["channels_available"] = channels_saved
+                                                                if "channel_versions" in saved_app:
+                                                                    meta["channel_versions"] = saved_app["channel_versions"]
+                                                                    meta["channel_versions_loaded"] = True
+
+                                                        pkgs.append(Package(
+                                                            name=name,
+                                                            version=version,
+                                                            description=meta["description"],
+                                                            metadata=meta
+                                                        ))
+                        except Exception as pe:
+                            self._log(f"pnpm global scan notice: {pe}", "system")
 
                 self._log(f"✓ Found {len(pkgs)} package(s)", "success")
                      
@@ -449,16 +721,53 @@ class NpmPartialScanWorker(BaseCmdWorker):
             pkgs = []
             if output:
                 try:
-                    data = json.loads(output)
-                    dependencies = data.get("dependencies", {})
-                    for name, info in dependencies.items():
-                        if isinstance(info, dict) and name.lower() in target_names:
-                            version = info.get("version", "")
-                            if version:
-                                meta = {"channel": detect_channel(version), "channels_available": ["latest"], "display_name": name, "description": ""}
-                                pkgs.append(Package(name=name, version=version, description=meta["description"], metadata=meta))
-                except json.JSONDecodeError:
+                    data = extract_json_from_output(output)
+                    if data and isinstance(data, dict):
+                        dependencies = data.get("dependencies", {})
+                        for name, info in dependencies.items():
+                            if isinstance(info, dict) and name.lower() in target_names:
+                                version = info.get("version", "")
+                                if version:
+                                    meta = {
+                                        "channel": detect_channel(version),
+                                        "channels_available": ["latest"],
+                                        "display_name": name,
+                                        "description": "",
+                                        "package_manager": "npm" if is_global else "",
+                                    }
+                                    pkgs.append(Package(name=name, version=version, description=meta["description"], metadata=meta))
+                except Exception:
                     pass
+
+            if is_global:
+                found_names = {p.name.lower() for p in pkgs}
+                missing_targets = target_names - found_names
+                if missing_targets:
+                    pnpm_path = NpmBaseHelper.find_pnpm(self.config_mgr)
+                    if pnpm_path:
+                        try:
+                            pnpm_cmd = [pnpm_path, "list", "--depth=0", "--json", "-g"]
+                            pnpm_res = self._run_command(pnpm_cmd, cwd=cmd_cwd, capture_output=True, stream_stdout=False)
+                            pnpm_data = extract_json_from_output(pnpm_res.stdout)
+                            if pnpm_data:
+                                pnpm_entries = pnpm_data if isinstance(pnpm_data, list) else [pnpm_data]
+                                for entry in pnpm_entries:
+                                    if isinstance(entry, dict):
+                                        deps = entry.get("dependencies", {})
+                                        for name, info in deps.items():
+                                            if isinstance(info, dict) and name.lower() in missing_targets:
+                                                version = info.get("version", "")
+                                                if version:
+                                                    meta = {
+                                                        "channel": detect_channel(version),
+                                                        "channels_available": ["latest"],
+                                                        "display_name": name,
+                                                        "description": "",
+                                                        "package_manager": "pnpm",
+                                                    }
+                                                    pkgs.append(Package(name=name, version=version, description=meta["description"], metadata=meta))
+                        except Exception:
+                            pass
 
             # Also try to check outdated for these specific packages to get latest_version
             outdated_cmd = [npm_path, "outdated", "--json"] + self.pkg_names
@@ -473,10 +782,12 @@ class NpmPartialScanWorker(BaseCmdWorker):
                 try:
                     out_data = json.loads(out_output)
                     for pkg in pkgs:
+                        ch = pkg.metadata.get("channel", "latest")
                         info = out_data.get(pkg.name)
                         if info and isinstance(info, dict):
-                            latest = info.get("latest")
-                            if latest and latest != pkg.version:
+                            latest = str(info.get("latest") or "").strip()
+                            # Only apply npm outdated's latest to packages in the 'latest' channel
+                            if ch == "latest" and latest and is_newer_semver(latest, pkg.version):
                                 pkg.latest_version = latest
                                 pkg.has_update = True
                 except json.JSONDecodeError:
@@ -527,7 +838,6 @@ class NpmUpdateCheckWorker(BaseCmdWorker):
                 except json.JSONDecodeError:
                     self._log("Warning: failed to parse npm outdated JSON output.", "stderr")
 
-            tags_check_list = []
             for pkg in self.env.packages:
                 if pkg.metadata is None:
                     pkg.metadata = {}
@@ -535,48 +845,60 @@ class NpmUpdateCheckWorker(BaseCmdWorker):
                 pkg.has_update = False
                 pkg.latest_version = ""
 
-                outdated_info = outdated_map.get(pkg.name)
-                latest_candidate = ""
-                if isinstance(outdated_info, dict):
-                    latest_candidate = str(outdated_info.get("latest") or outdated_info.get("wanted") or "").strip()
-                elif isinstance(outdated_info, str):
-                    latest_candidate = outdated_info.strip()
+                # 1. Fetch dist-tags: try fast HTTP first (same as config dialog), fallback to CLI
+                data = fetch_npm_dist_tags(pkg.name, self.registry_url, self.proxy_settings)
+                if not data and npm_path:
+                    cmd = [npm_path, "view", pkg.name, "dist-tags", "--json"]
+                    if self.registry_url:
+                        cmd.extend(["--registry", self.registry_url])
+                    res = self._run_command(cmd, capture_output=True, stream_stdout=False)
+                    if res.returncode == 0 and res.stdout.strip():
+                        try:
+                            parsed_cli = json.loads(res.stdout)
+                            if isinstance(parsed_cli, dict):
+                                data = parsed_cli
+                        except json.JSONDecodeError:
+                            pass
 
-                if latest_candidate:
-                    pkg.latest_version = latest_candidate
-                    pkg.has_update = (latest_candidate != pkg.version)
+                if isinstance(data, dict) and data:
+                    pkg.metadata["channel_versions"] = data
+                    pkg.metadata["channel_versions_loaded"] = True
+                    discovered = list(data.keys())
+                    others = sorted(c for c in discovered if c != "latest")
+                    pkg.metadata["channels_available"] = (["latest"] if "latest" in discovered else []) + others
 
-                target_channel = pkg.metadata.get("channel", "latest")
-                if pkg.has_update or target_channel != "latest":
-                    tags_check_list.append(pkg)
+                    # Re-verify and correct current channel with real dist-tags
+                    current_tag = detect_channel(pkg.version, dist_tags=data)
+                    target_channel = pkg.metadata.get("channel", "latest")
+                    if target_channel not in data:
+                        target_channel = current_tag
+                    elif target_channel == "latest" and current_tag != "latest":
+                        target_channel = current_tag
+                    pkg.metadata["channel"] = target_channel
 
-            # Only fetch dist-tags for packages where it matters (outdated or non-latest channel).
-            for pkg in tags_check_list:
-                cmd = [npm_path, "view", pkg.name, "dist-tags", "--json"]
-                if self.registry_url:
-                    cmd.extend(["--registry", self.registry_url])
-                res = self._run_command(cmd, capture_output=True, stream_stdout=False)
-                if res.returncode != 0 or not res.stdout.strip():
-                    continue
-                try:
-                    data = json.loads(res.stdout)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-
-                pkg.metadata["channel_versions"] = data
-                discovered = list(data.keys())
-                others = [c for c in discovered if c != "latest"]
-                others.sort()
-                final_channels = (["latest"] if "latest" in discovered else []) + others
-                pkg.metadata["channels_available"] = final_channels
-
-                target_channel = pkg.metadata.get("channel", "latest")
-                registry_target = data.get(target_channel)
-                if registry_target:
-                    pkg.latest_version = registry_target
-                    pkg.has_update = (registry_target != pkg.version)
+                    # Strictly check updates ONLY within the target Tag
+                    tag_target = data.get(target_channel)
+                    if tag_target and is_newer_semver(tag_target, pkg.version):
+                        pkg.latest_version = tag_target
+                        pkg.has_update = True
+                    else:
+                        pkg.latest_version = ""
+                        pkg.has_update = False
+                else:
+                    # Offline fallback: use npm outdated if package is on 'latest'
+                    current_tag = detect_channel(pkg.version)
+                    target_channel = pkg.metadata.get("channel") or current_tag
+                    pkg.metadata["channel"] = target_channel
+                    if target_channel == "latest":
+                        outdated_info = outdated_map.get(pkg.name)
+                        latest_candidate = ""
+                        if isinstance(outdated_info, dict):
+                            latest_candidate = str(outdated_info.get("latest") or outdated_info.get("wanted") or "").strip()
+                        elif isinstance(outdated_info, str):
+                            latest_candidate = outdated_info.strip()
+                        if latest_candidate and is_newer_semver(latest_candidate, pkg.version):
+                            pkg.latest_version = latest_candidate
+                            pkg.has_update = True
                         
             updates_found = sum(1 for pkg in self.env.packages if pkg.has_update)
             if updates_found > 0:
@@ -701,6 +1023,9 @@ class NpmBatchUpdateWorker(BaseCmdWorker):
 class NpmRuntimeUpdateWorker(BaseCmdWorker):
     """Worker to update Node.js runtime itself (not npm packages)."""
 
+    progress_changed = Signal(int, int, int, float, float)  # step_idx, downloaded, total, speed, eta
+    step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
+
     def __init__(self, env: Environment, use_nvm: bool = False):
         super().__init__()
         self.env = env
@@ -744,18 +1069,45 @@ class NpmRuntimeUpdateWorker(BaseCmdWorker):
                 self._log(self.result_message, "error")
                 return
 
-            for cmd in commands:
+            total_steps = len(commands)
+            for i, cmd in enumerate(commands):
+                step_name = "Upgrade Node.js"
+                if "nvm" in cmd:
+                    if "install" in cmd:
+                        step_name = "NVM Install"
+                    elif "use" in cmd:
+                        step_name = "NVM Use"
+                elif "winget" in cmd:
+                    step_name = "Winget Upgrade"
+                
+                self.step_changed.emit(i + 1, step_name, total_steps)
+                self.progress_changed.emit(i + 1, 0, 0, 0.0, 0.0)
+
                 result = self._run_command(cmd, capture_output=True)
+
+                is_winget_cmd = os.path.basename(str(cmd[0])).lower() in {"winget", "winget.exe"}
+                if is_winget_cmd and not self.success and "upgrade" in cmd:
+                    combined_err = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
+                    if "no installed package found" in combined_err:
+                        self._log("No installed package tracked by winget. Retrying with winget install...", "system")
+                        install_cmd = list(cmd)
+                        install_cmd[install_cmd.index("upgrade")] = "install"
+                        result = self._run_command(install_cmd, capture_output=True)
+
                 if not self.success:
                     combined = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
-                    is_winget_cmd = os.path.basename(str(cmd[0])).lower() in {"winget", "winget.exe"}
-                    if is_winget_cmd and (
-                        "failed when opening source" in combined
-                        or "0x8d15000f" in combined
-                    ):
+                    if is_winget_cmd:
                         self.winget_failed = True
-                        self.result_message = "winget source unavailable."
-                        self._log(f"✗ winget failed — installer fallback available", "stderr")
+                        if "no installed package found" in combined:
+                            reason = "No installed package found matching input criteria in winget"
+                        elif "no package found" in combined:
+                            reason = "Package not found in configured winget sources"
+                        elif "failed when opening source" in combined or "0x8d15000f" in combined:
+                            reason = "winget source unavailable"
+                        else:
+                            reason = "winget command failed"
+                        self.result_message = f"winget update failed: {reason}."
+                        self._log(f"✗ {self.result_message} — installer fallback available", "stderr")
                     else:
                         self.result_message = "Node.js runtime update command failed."
                         self._log(f"✗ {self.result_message}", "error")
@@ -798,14 +1150,11 @@ class NpmManager(PackageManager):
         """Build type/name/tags for auto-discovered standalone node_modules."""
         norm_path = os.path.normpath(path)
         norm_key = os.path.normcase(norm_path)
-        home_modules = os.path.normcase(os.path.normpath(os.path.join(os.path.expanduser("~"), "node_modules")))
         appdata_modules = os.path.normcase(
             os.path.normpath(os.path.join(os.path.expandvars(r"%APPDATA%"), "npm", "node_modules"))
         ) if os.name == "nt" else ""
 
         tags = ["auto", "standalone-node_modules"]
-        if norm_key == home_modules:
-            return "user_home_modules", "User Home node_modules", tags + ["location:home"]
         if appdata_modules and norm_key == appdata_modules:
             return "user_roaming_modules", "Roaming npm node_modules", tags + ["location:appdata"]
 
@@ -940,9 +1289,47 @@ class NpmManager(PackageManager):
                 break
         self.updates_checked.emit(env)
 
+    def _should_use_pnpm(self) -> tuple[bool, str]:
+        settings = getattr(self.config_mgr.config, "npm_settings", {}) or {}
+        use_pnpm = bool(settings.get("use_pnpm", False))
+        if not use_pnpm:
+            return False, ""
+        from core.utils import get_pnpm_path
+        pnpm_path = get_pnpm_path(self.config_mgr)
+        if pnpm_path and (pnpm_path != "pnpm" or shutil.which("pnpm") or shutil.which("pnpm.cmd") or shutil.which("pnpm.exe")):
+            return True, pnpm_path
+        return False, ""
+
     def build_update_command(self, env: Environment, pkg_names: list[str]) -> list[str]:
-        npm_path = NpmBaseHelper.find_npm() or "npm"
+        use_pnpm, pnpm_path = self._should_use_pnpm()
         is_global, cwd, prefix_override = NpmBaseHelper.resolve_env_command_context(env)
+
+        if not use_pnpm and is_global and env.packages:
+            pnpm_count = 0
+            for spec in pkg_names:
+                clean = extract_npm_package_name(spec)
+                matched = next((p for p in env.packages if p.name.lower() == clean.lower()), None)
+                if matched and matched.metadata.get("package_manager") == "pnpm":
+                    pnpm_count += 1
+            if pnpm_count == len(pkg_names):
+                candidate = NpmBaseHelper.find_pnpm(self.config_mgr)
+                if candidate:
+                    use_pnpm = True
+                    pnpm_path = candidate
+
+        if use_pnpm:
+            cmd = [pnpm_path, "add"]
+            if is_global:
+                cmd.append("-g")
+            if prefix_override:
+                cmd.extend(["--dir", prefix_override])
+            registry = resolve_npm_registry_url(self.config_mgr)
+            if registry:
+                cmd.extend(["--registry", registry])
+            cmd.extend(pkg_names)
+            return cmd
+
+        npm_path = NpmBaseHelper.find_npm() or "npm"
         cmd = [npm_path, "install"]
         if is_global:
             cmd.insert(2, "-g")
@@ -955,8 +1342,32 @@ class NpmManager(PackageManager):
         return cmd
 
     def build_remove_command(self, env: Environment, pkg_names: list[str]) -> list[str]:
-        npm_path = NpmBaseHelper.find_npm() or "npm"
+        use_pnpm, pnpm_path = self._should_use_pnpm()
         is_global, cwd, prefix_override = NpmBaseHelper.resolve_env_command_context(env)
+
+        if not use_pnpm and is_global and env.packages:
+            pnpm_count = 0
+            for spec in pkg_names:
+                clean = extract_npm_package_name(spec)
+                matched = next((p for p in env.packages if p.name.lower() == clean.lower()), None)
+                if matched and matched.metadata.get("package_manager") == "pnpm":
+                    pnpm_count += 1
+            if pnpm_count == len(pkg_names):
+                candidate = NpmBaseHelper.find_pnpm(self.config_mgr)
+                if candidate:
+                    use_pnpm = True
+                    pnpm_path = candidate
+
+        if use_pnpm:
+            cmd = [pnpm_path, "remove"]
+            if is_global:
+                cmd.append("-g")
+            if prefix_override:
+                cmd.extend(["--dir", prefix_override])
+            cmd.extend(pkg_names)
+            return cmd
+
+        npm_path = NpmBaseHelper.find_npm() or "npm"
         cmd = [npm_path, "uninstall"]
         if is_global:
             cmd.insert(2, "-g")
@@ -966,7 +1377,6 @@ class NpmManager(PackageManager):
         return cmd
 
     def build_install_command(self, env: Environment, pkg_names: str, channel: str = "latest") -> list[str]:
-        npm_path = NpmBaseHelper.find_npm() or "npm"
         is_global, cwd, prefix_override = NpmBaseHelper.resolve_env_command_context(env)
         
         if not isinstance(channel, str):
@@ -975,7 +1385,6 @@ class NpmManager(PackageManager):
             channel = "latest"
 
         specs = []
-        # Support both string (space separated) and list of strings
         if isinstance(pkg_names, list):
             names_to_process = pkg_names
         else:
@@ -987,6 +1396,20 @@ class NpmManager(PackageManager):
             else:
                 specs.append(p)
 
+        use_pnpm, pnpm_path = self._should_use_pnpm()
+        if use_pnpm:
+            cmd = [pnpm_path, "add"]
+            if is_global:
+                cmd.append("-g")
+            if prefix_override:
+                cmd.extend(["--dir", prefix_override])
+            registry = resolve_npm_registry_url(self.config_mgr)
+            if registry:
+                cmd.extend(["--registry", registry])
+            cmd.extend(specs)
+            return cmd
+
+        npm_path = NpmBaseHelper.find_npm() or "npm"
         cmd = [npm_path, "install"]
         if is_global:
             cmd.insert(2, "-g")
@@ -998,7 +1421,7 @@ class NpmManager(PackageManager):
         cmd.extend(specs)
         return cmd
 
-    def update_runtime(self, env: Environment, use_nvm: bool = False):
+    def update_runtime(self, env: Environment, use_nvm: bool = False) -> NpmRuntimeUpdateWorker:
         worker = NpmRuntimeUpdateWorker(env, use_nvm=use_nvm)
         worker.log_msg.connect(self.log_msg)
         worker.log_batch.connect(self.log_batch)
@@ -1013,3 +1436,4 @@ class NpmManager(PackageManager):
 
         worker.finished.connect(on_finished)
         worker.start()
+        return worker

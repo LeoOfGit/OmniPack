@@ -72,6 +72,7 @@ class OmniPackWindow(QMainWindow):
         # Restore UI State (this sets the active tab and triggers scan)
         self._restore_ui_state()
         self._schedule_pypi_cache_refresh()
+        self._schedule_backend_auto_install()
 
     def _set_app_icon(self):
         icon_path = get_app_root() / "resources" / "OmniPack.ico"
@@ -239,6 +240,33 @@ class OmniPackWindow(QMainWindow):
                 pip_settings=pip_settings,
             ),
         )
+
+    def _schedule_backend_auto_install(self):
+        settings = getattr(self.config_mgr.config, "npm_settings", {}) or {}
+        auto_install = bool(settings.get("auto_install_missing_backends", True))
+        if not auto_install:
+            return
+
+        from core.utils import is_pnpm_installed, is_uv_installed
+        missing_uv = not is_uv_installed(self.config_mgr)
+        missing_pnpm = not is_pnpm_installed(self.config_mgr)
+
+        if not missing_uv and not missing_pnpm:
+            return
+
+        from core.backend_installer import BackendAutoInstallerWorker
+        from PySide6.QtCore import QTimer
+
+        def _start_installer():
+            self._backend_installer_worker = BackendAutoInstallerWorker(self.config_mgr, parent=self)
+            def _on_backend_installed(name, success, path):
+                if success:
+                    msg = f"Auto-installed {name} engine ({path})"
+                    self.status_bar.showMessage(msg, 5000)
+            self._backend_installer_worker.backend_installed.connect(_on_backend_installed)
+            self._backend_installer_worker.start()
+
+        QTimer.singleShot(2500, _start_installer)
 
     def _ensure_visible_on_screen(self):
         """Ensure window is visible and within screen bounds."""

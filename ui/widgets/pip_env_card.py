@@ -3,6 +3,7 @@ import os
 from PySide6.QtWidgets import (
     QLabel, QPushButton, QCheckBox, QDialog, QLineEdit, QDialogButtonBox, QVBoxLayout
 )
+from PySide6.QtCore import Signal
 from core.manager_base import Environment
 from ui.widgets.add_package_dialog import AddPackageDialog
 from ui.widgets.env_card_base import BaseEnvCard
@@ -11,8 +12,46 @@ from core.utils import determine_path_tooltip
 
 
 class PipEnvCard(BaseEnvCard):
+    download_updated_wheels_requested = Signal(str)  # env_path
+    export_whl_urls_requested = Signal(str)           # env_path
+
     def __init__(self, env: Environment):
         super().__init__(env)
+
+    def _show_context_menu(self, global_pos):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+
+        pkg_list = self.env.packages if self.env.packages is not None else []
+        outdated_pkgs = [
+            p for p in pkg_list
+            if not getattr(p, "is_missing", False) and getattr(p, "has_update", False)
+        ]
+
+        dl_whl_action = menu.addAction("📥 Download Update whl")
+        dl_whl_action.setEnabled(len(outdated_pkgs) > 0)
+
+        export_urls_action = menu.addAction("📋 Export Update whl URLs")
+        export_urls_action.setEnabled(len(outdated_pkgs) > 0)
+
+        menu.addSeparator()
+        rename_action = menu.addAction("✏️ Rename Environment")
+        edit_action = menu.addAction("⚙️ Edit Settings")
+        menu.addSeparator()
+        del_action = menu.addAction("❌ Delete Environment")
+
+        action = menu.exec(global_pos)
+
+        if action == dl_whl_action:
+            self.download_updated_wheels_requested.emit(self.env.path)
+        elif action == export_urls_action:
+            self.export_whl_urls_requested.emit(self.env.path)
+        elif action == rename_action:
+            self.rename_requested.emit(self.env.path)
+        elif action == edit_action:
+            self.edit_requested.emit(self.env.path)
+        elif action == del_action:
+            self.remove_env_requested.emit(self.env.path)
 
     def _build_header_ui(self):
         super()._build_header_ui()
@@ -27,6 +66,11 @@ class PipEnvCard(BaseEnvCard):
         self.type_lbl = QLabel()
         self.type_lbl.setObjectName("EnvTypeBadge")
         self.h_layout.addWidget(self.type_lbl)
+
+        self.host_badge_lbl = QLabel()
+        self.host_badge_lbl.setObjectName("EnvHostBadge")
+        self.host_badge_lbl.setVisible(False)
+        self.h_layout.addWidget(self.host_badge_lbl)
 
         self.h_layout.addStretch()
 
@@ -101,6 +145,26 @@ class PipEnvCard(BaseEnvCard):
         else:
             self.type_lbl.setText("")
             self.type_lbl.setStyleSheet("")
+
+        from core.utils import is_self_hosting_env
+        is_host = is_self_hosting_env(str(self.env.path))
+        if is_host:
+            self.host_badge_lbl.setText("[当前宿主 ⚠️]")
+            self.host_badge_lbl.setStyleSheet(
+                "color: #FFB300; font-weight: bold; background: rgba(255, 179, 0, 0.15); "
+                "border-radius: 3px; padding: 1px 4px;"
+            )
+            self.host_badge_lbl.setToolTip(
+                "【当前运行宿主】\n"
+                "OmniPack 正在通过此虚拟环境运行。\n"
+                "受 Windows 进程文件锁定限制，python.exe 及当前加载的核心模块（如 PySide6）"
+                "处于独占占用状态，无法直接在软件内更新或升级小版本。"
+            )
+            self.host_badge_lbl.setVisible(True)
+            tooltip = f"⚠️ [OmniPack 正在通过此环境运行 (锁定中)]\n{tooltip}"
+            self.name_lbl.setToolTip(tooltip)
+        else:
+            self.host_badge_lbl.setVisible(False)
             
         runtime_ver = getattr(self.env, "runtime_version", "") or self.env.python_version
         runtime_latest = getattr(self.env, "runtime_latest_version", "")
@@ -116,22 +180,48 @@ class PipEnvCard(BaseEnvCard):
         pkg_count = len(real_pkgs) if getattr(self.env, "is_scanned", False) else "?"
         outdated_count = sum(1 for p in real_pkgs if p.has_update) if getattr(self.env, "is_scanned", False) else 0
 
-        self.count_lbl.setText(f"{pkg_count} pkgs")
-
-        if outdated_count > 0:
-            self.badge_lbl.setText(f"⬆ {outdated_count}")
-            self.badge_lbl.setVisible(True)
-            self.up_all_btn.setVisible(True)
-        else:
+        if getattr(self.env, "is_broken", False):
+            self.count_lbl.setText("⚠️ Damaged")
+            self.count_lbl.setStyleSheet("color: #F44336; font-weight: bold;")
+            self.count_lbl.setToolTip(f"Interpreter damaged: {getattr(self.env, 'broken_reason', '')}\nClick the Py button on the right to repair")
             self.badge_lbl.setVisible(False)
             self.up_all_btn.setVisible(False)
-
-        if runtime_has_update:
             self.runtime_up_btn.setVisible(True)
-            self.runtime_up_btn.setToolTip(f"Update Python runtime: {runtime_ver} -> {runtime_latest}")
+            self.runtime_up_btn.setText("Py")
+            self.runtime_up_btn.setStyleSheet("color: #F44336; font-weight: bold; border: 1px solid #F44336;")
+            self.runtime_up_btn.setToolTip("Repair Python interpreter in this environment")
+            self.add_pkg_btn.setEnabled(False)
+            self.term_btn.setEnabled(True)
         else:
-            self.runtime_up_btn.setVisible(False)
-            self.runtime_up_btn.setToolTip("Python runtime is up to date")
+            self.count_lbl.setText(f"{pkg_count} pkgs")
+            self.count_lbl.setStyleSheet("")
+            self.count_lbl.setToolTip("")
+            self.add_pkg_btn.setEnabled(True)
+            self.term_btn.setEnabled(True)
+
+            if outdated_count > 0:
+                self.badge_lbl.setText(f"⬆ {outdated_count}")
+                self.badge_lbl.setVisible(True)
+                self.up_all_btn.setVisible(True)
+            else:
+                self.badge_lbl.setVisible(False)
+                self.up_all_btn.setVisible(False)
+
+            self.runtime_up_btn.setText("Py")
+            self.runtime_up_btn.setStyleSheet("")
+            if runtime_has_update:
+                self.runtime_up_btn.setVisible(True)
+                if is_host:
+                    self.runtime_up_btn.setToolTip(
+                        f"Update Python runtime: {runtime_ver} -> {runtime_latest} "
+                        "(⚠️ 当前环境正运行 OmniPack，点击查看外部升级命令)"
+                    )
+                else:
+                    self.runtime_up_btn.setToolTip(f"Update Python runtime: {runtime_ver} -> {runtime_latest}")
+            else:
+                self.runtime_up_btn.setVisible(False)
+                self.runtime_up_btn.setToolTip("Python runtime is up to date")
 
         if self.is_expanded and getattr(self.env, "is_scanned", False):
             self._start_lazy_load()
+

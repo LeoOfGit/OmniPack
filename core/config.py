@@ -127,6 +127,9 @@ class ConfigManager:
             "auto_refresh_on_start": True,
             "source_mode": "system",  # system | official | custom
             "registry_url": "",
+            "use_pnpm": False,
+            "pnpm_path": "",
+            "auto_install_missing_backends": True,
         }
 
     @staticmethod

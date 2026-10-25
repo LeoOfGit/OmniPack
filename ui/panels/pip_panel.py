@@ -23,6 +23,8 @@ class RuntimeInstallerWorker(BaseCmdWorker):
     """Download and run the official runtime installer as a winget fallback."""
 
     installer_done = Signal(bool, str)  # success, message
+    progress_changed = Signal(int, int, int, float, float)  # step_idx, downloaded, total, speed, eta
+    step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
 
     def __init__(self, runtime_kind: str, version: str, proxy_settings=None):
         super().__init__()
@@ -32,13 +34,35 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
     def run(self):
         try:
+            self.step_changed.emit(1, "获取源", 4)
             label = "Node.js" if self.runtime_kind == "node" else "Python"
             self._log(
                 f"Downloading {label} {self.version} installer...",
                 "system",
             )
 
+            import time
+            start_time = time.monotonic()
+            last_downloaded = 0
+            last_time = start_time
+
             def _progress(downloaded: int, total: int):
+                nonlocal last_downloaded, last_time
+                now = time.monotonic()
+                elapsed = now - start_time
+                interval_time = now - last_time
+                
+                if interval_time > 0:
+                    speed = (downloaded - last_downloaded) / interval_time
+                else:
+                    speed = downloaded / elapsed if elapsed > 0 else 0.0
+                    
+                eta = (total - downloaded) / speed if speed > 0 and total > 0 else 0.0
+                self.progress_changed.emit(2, downloaded, total, speed, eta)
+                
+                last_downloaded = downloaded
+                last_time = now
+
                 if total:
                     pct = downloaded * 100 // total
                     self._log(
@@ -51,6 +75,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
                         "system",
                     )
 
+            self.step_changed.emit(2, "下载包", 4)
             installer_path, err = download_runtime_installer(
                 self.runtime_kind,
                 self.version,
@@ -65,12 +90,18 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
             self._log(f"✓ Downloaded to {installer_path}", "success")
 
+            self.step_changed.emit(3, "校验签名", 4)
+            self.progress_changed.emit(3, 0, 0, 0.0, 0.0)
+
             cmd, cmd_err = build_installer_run_command(installer_path, self.runtime_kind)
             if cmd_err:
                 self.success = False
                 self._log(f"✗ {cmd_err}", "error")
                 self.installer_done.emit(False, cmd_err)
                 return
+
+            self.step_changed.emit(4, "系统安装", 4)
+            self.progress_changed.emit(4, 0, 0, 0.0, 0.0)
 
             self._log("Running installer (may require administrator privileges)...", "system")
             self._run_command(cmd)
@@ -245,6 +276,16 @@ class PipPanel(BasePanel):
             self.pip_mgr.reload_envs()
             envs = self.pip_mgr.list_environments()
 
+            self._total_scan_count = len(envs) if envs else 1
+            self._scanned_envs_count = 0
+
+            self.task_monitor.start_task(
+                task_name="Scan Environments",
+                total_steps=self._total_scan_count,
+                step_names=[e.name for e in envs] if envs else ["Scan"],
+                escape_url=""
+            )
+
             force_show = getattr(self.config_mgr.config, "force_show_setup", False)
             if force_show:
                 self.setup_widget.show()
@@ -276,6 +317,8 @@ class PipPanel(BasePanel):
 
                 card.refresh_requested.connect(self._refresh_single_env)
                 card.runtime_update_requested.connect(self._update_runtime_in_env)
+                card.download_updated_wheels_requested.connect(self._on_download_updated_wheels)
+                card.export_whl_urls_requested.connect(self._on_export_whl_urls)
                 card.update_all_requested.connect(self._update_all_in_env)
                 card.update_package_requested.connect(lambda p, c, e: self._start_pkg_update(p, e))
                 card.remove_package_requested.connect(self._start_pkg_remove)
@@ -309,6 +352,15 @@ class PipPanel(BasePanel):
             self.refresh_btn.setEnabled(True)
 
     def _on_env_scanned(self, env: Environment):
+        self._scanned_envs_count = getattr(self, "_scanned_envs_count", 0) + 1
+        total_scans = getattr(self, "_total_scan_count", 1)
+        self.task_monitor.update_progress(
+            current_step=min(self._scanned_envs_count, total_scans),
+            downloaded=min(self._scanned_envs_count, total_scans),
+            total=total_scans,
+            speed=0.0,
+            eta=0.0
+        )
         norm_key = self._path_key(env.path)
         if norm_key in self._env_cards:
             card = self._env_cards[norm_key]
@@ -324,6 +376,7 @@ class PipPanel(BasePanel):
 
     def _check_all_tasks_done(self):
         if not self.pip_mgr._active_workers:
+            self.task_monitor.finish_task(success=True)
             self.refresh_btn.setEnabled(True)
             self._log("All tasks completed.", "system")
             self._update_status_counts()
@@ -517,6 +570,16 @@ class PipPanel(BasePanel):
         target_key = self._path_key(env_path)
         env = self._find_env_by_path(self.pip_mgr.environments, env_path)
         if env:
+            self._total_scan_count = 1
+            self._scanned_envs_count = 0
+            if not self.task_monitor.active:
+                self.task_monitor.start_task(
+                    task_name=f"Refresh Env: {env.name}",
+                    total_steps=1,
+                    step_names=["Scan Metadata"],
+                    escape_url=""
+                )
+                self.task_monitor.update_progress(1, 0, 1, 0.0, 0.0)
             self._log(f"Refreshing {env.name}...", "system")
             if schedule_full:
                 self._deferred_full_refresh_envs.add(target_key)
@@ -588,20 +651,90 @@ class PipPanel(BasePanel):
         if not env:
             return
 
-        current_ver = getattr(env, "runtime_version", "") or getattr(env, "python_version", "") or "Unknown"
-        latest_ver = getattr(env, "runtime_latest_version", "") or "latest patch"
-        if not getattr(env, "runtime_has_update", False):
+        if getattr(env, "is_broken", False):
+            from ui.widgets.env_repair_dialog import EnvRepairDialog
+            from PySide6.QtWidgets import QDialog
+            dialog = EnvRepairDialog(env, self.pip_mgr.environments, self)
+            if dialog.exec() == QDialog.Accepted:
+                action, target = dialog.get_result()
+                if action == "install":
+                    ver = env.python_version or env.runtime_version
+                    if not ver:
+                        ver = getattr(env, "runtime_cycle", "") or "3.13"
+                    self._offer_installer_fallback("python", ver, env.path)
+                elif action == "migrate" and target:
+                    self._start_migrate_env(env, target)
+                elif action == "manual":
+                    from PySide6.QtWidgets import QApplication
+                    cmd = f'py -m venv --upgrade "{env.path}"'
+                    QApplication.clipboard().setText(cmd)
+                    QMessageBox.information(self, "Command has been copied to the clipboard", f"Command has been copied to the clipboard:\n{cmd}\n Please run it in a terminal that contains a valid Python interpreter.")
+            return
+
+        current_ver = getattr(env, "runtime_version", "") or getattr(env, "python_version", "") or ""
+        latest_ver = getattr(env, "runtime_latest_version", "") or ""
+        has_flag = bool(getattr(env, "runtime_has_update", False))
+
+        from core.runtime_update import is_newer_version
+        has_update = has_flag or (bool(current_ver) and bool(latest_ver) and is_newer_version(latest_ver, current_ver))
+
+        if not has_update and not getattr(env, "is_broken", False):
             self._log(f"No Python runtime update available in {env.name}.", "system")
+            QMessageBox.information(
+                self,
+                "No Runtime Update Available",
+                f"Python runtime in {env.name} is already up to date ({current_ver or 'latest'}).",
+            )
             return
 
         env_type = str(getattr(env, "type", "") or "").lower()
         cycle = getattr(env, "runtime_cycle", "") or ""
         cycle_display = f"Python {cycle}" if cycle else "Python"
 
+        from core.utils import is_self_hosting_env
+        if is_self_hosting_env(env.path):
+            py_target = f"-{cycle}" if cycle else ""
+            upgrade_cmd = f'py {py_target} -m venv --upgrade "{env.path}"'.strip()
+
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle("当前环境正在运行 OmniPack (锁定中)")
+            box.setText(
+                f"⚠️ 无法在软件内直接升级当前宿主环境\n\n"
+                f"检测到虚拟环境「{env.name}」正被 OmniPack 当前主进程占用。\n\n"
+                f"在 Windows 系统中，正在运行的 python.exe 受到操作系统内核的独占文件锁定，"
+                f"禁止在运行期间覆写程序本身。因此直接在软件内就地升级会触发拒绝访问错误。\n\n"
+                f"【建议操作方式】\n"
+                f"1. 复制下方升级命令；\n"
+                f"2. 退出 OmniPack 并在系统外部终端（PowerShell / CMD）中执行：\n\n"
+                f"   {upgrade_cmd}\n"
+            )
+            copy_exit_btn = box.addButton("复制命令并退出 OmniPack", QMessageBox.AcceptRole)
+            copy_btn = box.addButton("仅复制命令", QMessageBox.ActionRole)
+            cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(copy_exit_btn)
+            box.exec()
+
+            clicked_btn = box.clickedButton()
+            if clicked_btn in (copy_exit_btn, copy_btn):
+                from PySide6.QtWidgets import QApplication
+                QApplication.clipboard().setText(upgrade_cmd)
+                if clicked_btn == copy_exit_btn:
+                    self._log(f"Upgrade command copied: {upgrade_cmd}. Exiting OmniPack...", "system")
+                    QApplication.instance().quit()
+                else:
+                    self._log(f"Upgrade command copied: {upgrade_cmd}", "system")
+                    QMessageBox.information(
+                        self,
+                        "已复制到剪贴板",
+                        f"升级命令已成功复制到剪贴板：\n\n{upgrade_cmd}\n\n请在退出 OmniPack 后，在外部终端中粘贴运行。"
+                    )
+            return
+
         if env_type == "venv" and os.name == "nt":
             msg = (
                 f"Update {cycle_display} runtime in {env.name}?\n\n"
-                f"{current_ver} -> {latest_ver}\n\n"
+                f"{current_ver or 'Current'} -> {latest_ver or 'Latest'}\n\n"
                 f"This will first update the system {cycle_display} installation via winget if necessary,\n"
                 f"then upgrade this virtual environment.\n\n"
                 f"This does not update packages."
@@ -609,7 +742,7 @@ class PipPanel(BasePanel):
         else:
             msg = (
                 f"Update {cycle_display} runtime in {env.name}?\n\n"
-                f"{current_ver} -> {latest_ver}\n\n"
+                f"{current_ver or 'Current'} -> {latest_ver or 'Latest'}\n\n"
                 f"This does not update packages."
             )
 
@@ -620,11 +753,129 @@ class PipPanel(BasePanel):
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
+            self.console.setVisible(True)
             self.console.log_divider(f"RUNTIME UPDATE in {env.name}")
-            self.pip_mgr.update_runtime(env)
+            worker = self.pip_mgr.update_runtime(env)
+            self.task_monitor.start_task(
+                task_name=f"Update Python {latest_ver or 'Latest'}",
+                total_steps=2,
+                step_names=["Upgrade Sys Python", "Upgrade Venv"],
+            )
+            worker.step_changed.connect(
+                lambda step_idx, step_name, total_steps: self.task_monitor.update_progress(
+                    step_idx, 0, 0, 0, 0
+                )
+            )
+            worker.progress_changed.connect(
+                lambda step_idx, downloaded, total, speed, eta: self.task_monitor.update_progress(
+                    step_idx, downloaded, total, speed, eta
+                )
+            )
+
+    def _on_export_whl_urls(self, env_path: str):
+        env = self._find_env_by_path(self.pip_mgr.environments, env_path)
+        if not env:
+            return
+
+        pkg_list = env.packages if env.packages is not None else []
+        outdated_pkgs = [
+            p for p in pkg_list
+            if not getattr(p, "is_missing", False) and getattr(p, "has_update", False)
+        ]
+
+        if not outdated_pkgs:
+            QMessageBox.information(
+                self,
+                "No Updates Available",
+                f"No outdated packages found in {env.name}.",
+            )
+            return
+
+        from PySide6.QtWidgets import QFileDialog
+        output_file, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Select TXT File to Export whl URLs ({env.name})",
+            "updated_wheels_urls.txt",
+            "Text Files (*.txt);;All Files (*)",
+        )
+        if not output_file:
+            return
+
+        self.console.log_divider(f"EXPORT WHL URLS in {env.name}")
+        self._log(
+            f"Resolving whl URLs for {len(outdated_pkgs)} package(s) -> {output_file}...",
+            "system",
+        )
+        self.pip_mgr.export_updated_wheels_urls(env, outdated_pkgs, output_file)
+
+    def _on_download_updated_wheels(self, env_path: str):
+        env = self._find_env_by_path(self.pip_mgr.environments, env_path)
+        if not env:
+            return
+
+        pkg_list = env.packages if env.packages is not None else []
+        outdated_pkgs = [
+            p for p in pkg_list
+            if not getattr(p, "is_missing", False) and getattr(p, "has_update", False)
+        ]
+
+        if not outdated_pkgs:
+            QMessageBox.information(
+                self,
+                "No Updates Available",
+                f"No outdated packages found in {env.name}.",
+            )
+            return
+
+        from PySide6.QtWidgets import QFileDialog
+        dest_dir = QFileDialog.getExistingDirectory(
+            self,
+            f"Select Folder to Save Wheel Files ({env.name})",
+            "",
+        )
+        if not dest_dir:
+            return
+
+        self.console.log_divider(f"DOWNLOAD WHEELS in {env.name}")
+        self._log(
+            f"Starting download of {len(outdated_pkgs)} wheel(s) to {dest_dir}...",
+            "system",
+        )
+        self.pip_mgr.download_updated_wheels(env, outdated_pkgs, dest_dir)
+
+    def _start_migrate_env(self, env, target_exe_path, extra_args=None):
+        import os
+        from PySide6.QtCore import QThread, Signal
+        import subprocess
+
+        class MigrateThread(QThread):
+            finished_sig = Signal(bool, str)
+            def run(self):
+                try:
+                    cmd = [target_exe_path] + (extra_args or []) + ["-m", "venv", "--upgrade", env.path]
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    if res.returncode == 0:
+                        self.finished_sig.emit(True, "Migration successful!")
+                    else:
+                        self.finished_sig.emit(False, res.stderr or "Unkown error")
+                except Exception as e:
+                    self.finished_sig.emit(False, str(e))
+
+        self._log(f"Migrating {env.name} using {target_exe_path}...", "system")
+        self._migrate_thread = MigrateThread()
+        def on_done(success, msg):
+            if success:
+                self._log(f"Migrate success: {msg}", "success")
+                self._refresh_single_env(env.path)
+            else:
+                self._log(f"Migrate failed: {msg}", "error")
+                QMessageBox.warning(self, "Migration failed", msg)
+        self._migrate_thread.finished_sig.connect(on_done)
+        self._migrate_thread.start()
 
     def _on_runtime_update_done(self, env_path: str, success: bool, message: str,
                                  winget_failed: bool = False, target_version: str = ""):
+        self.task_monitor.finish_task(success=success, message=message)
         env = self._find_env_by_path(self.pip_mgr.environments, env_path)
         env_name = env.name if env else env_path
         if success:
@@ -646,17 +897,17 @@ class PipPanel(BasePanel):
         label = "Node.js" if runtime_kind == "node" else "Python"
         url = get_python_installer_url(version) if runtime_kind == "python" else ""
         msg = (
-            f"winget is unable to access its package source.\n\n"
-            f"Would you like to download the official {label} {version} installer "
-            f"and run it instead?\n\n"
-            f"This will download ~30 MB and run the installer (may need admin rights)."
+            f"winget 无法完成 {label} 的自动升级（本地可能未通过 winget 托管，或源暂未收录该版本）。\n\n"
+            f"是否直接下载官方 {label} {version} 安装程序并执行就地升级？\n\n"
+            f"• 将自动下载官方安装包（约 25~30 MB）并静默执行安装升级。\n"
+            f"• 升级将保留现有环境配置（可能需要管理员权限）。"
         )
         msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("winget Unavailable — Installer Fallback")
+        msg_box.setWindowTitle(f"{label} 更新备选方案 — 官方安装程序")
         msg_box.setText(msg)
-        download_btn = msg_box.addButton("Download && Install", QMessageBox.AcceptRole)
-        open_btn = msg_box.addButton("Open Download Page", QMessageBox.ActionRole)
-        cancel_btn = msg_box.addButton("Cancel", QMessageBox.RejectRole)
+        download_btn = msg_box.addButton("下载并安装 (Download & Install)", QMessageBox.AcceptRole)
+        open_btn = msg_box.addButton("打开官网下载页 (Open Webpage)", QMessageBox.ActionRole)
+        cancel_btn = msg_box.addButton("取消 (Cancel)", QMessageBox.RejectRole)
         msg_box.exec()
         clicked = msg_box.clickedButton()
 
@@ -681,9 +932,40 @@ class PipPanel(BasePanel):
         self._installer_worker.installer_done.connect(
             lambda success, msg: self._on_installer_done(env_path, success, msg)
         )
+
+        label = "Node.js" if runtime_kind == "node" else "Python"
+        from core.runtime_update import get_python_installer_url, get_node_installer_url
+        try:
+            escape_url = get_node_installer_url(version) if runtime_kind == "node" else get_python_installer_url(version)
+        except Exception:
+            escape_url = "https://nodejs.org/en/download/" if runtime_kind == "node" else "https://www.python.org/downloads/"
+
+        self.task_monitor.start_task(
+            task_name=f"Install {label} {version}",
+            total_steps=4,
+            step_names=["Fetch Release", "Download Pkg", "Verify Signature", "System Install"],
+            escape_url=escape_url
+        )
+
+        self._installer_worker.step_changed.connect(
+            lambda step_idx, step_name, total_steps: self.task_monitor.update_progress(
+                step_idx, 0, 0, 0, 0
+            )
+        )
+        self._installer_worker.progress_changed.connect(
+            lambda step_idx, downloaded, total, speed, eta: self.task_monitor.update_progress(
+                step_idx, downloaded, total, speed, eta
+            )
+        )
+
         self._installer_worker.start()
 
     def _on_installer_done(self, env_path: str, success: bool, message: str):
+        if success:
+            self.task_monitor.finish_task(success=True)
+        else:
+            self.task_monitor.finish_task(success=False, message=message)
+
         if hasattr(self, "setup_widget"):
             self.setup_widget.reset_state()
             
@@ -692,10 +974,69 @@ class PipPanel(BasePanel):
         elif message:
             QMessageBox.warning(self, "Installer Failed", message)
             
+        if env_path and success:
+            env = self._find_env_by_path(self.pip_mgr.environments, env_path)
+            if env and getattr(env, "type", "") == "venv":
+                import shutil
+                py_launcher = shutil.which("py")
+                if py_launcher:
+                    cycle = getattr(env, "runtime_cycle", "")
+                    extra_args = [f"-{cycle}"] if cycle else []
+                    self._start_migrate_env(env, py_launcher, extra_args)
+                    return
+                else:
+                    py_cmd = shutil.which(f"python{getattr(env, 'runtime_cycle', '')}")
+                    if py_cmd:
+                        self._start_migrate_env(env, py_cmd)
+                        return
+                        
         if env_path:
             self._refresh_single_env(env_path, scan_mode="fast", schedule_full=True)
         else:
             self.start_scan()
+
+    def _confirm_host_env_package_mutation(self, env, pkg_names: list[str], action: str = "update") -> bool:
+        """Check if modifying packages in this environment carries host lock risk, and prompt user if needed.
+
+        Returns True if the operation should proceed, False to abort.
+        """
+        from core.utils import is_self_hosting_env
+        if not is_self_hosting_env(env.path):
+            return True
+
+        raw_names = []
+        for name in pkg_names:
+            clean = name.split(":", 1)[0].split("==", 1)[0].split(">=", 1)[0].strip().lower()
+            if clean:
+                raw_names.append(clean)
+
+        locked_suspects = {"pyside6", "shiboken6", "pywinpty", "winpty", "pyte"}
+        matched_locked = [n for n in raw_names if n in locked_suspects]
+        is_risky = bool(matched_locked) or len(raw_names) > 3
+
+        if is_risky:
+            pkg_desc = ", ".join(matched_locked) if matched_locked else (f"{len(raw_names)} 个包" if len(raw_names) > 1 else (raw_names[0] if raw_names else "相关依赖"))
+            action_verb = "更新" if action == "update" else "卸载"
+            msg = (
+                f"⚠️ 【当前虚拟环境正用于运行 OmniPack】风险提示\n\n"
+                f"虚拟环境「{env.name}」正被 OmniPack 当前主进程占用。\n\n"
+                f"本次尝试{action_verb}的包涉及：{pkg_desc}。\n"
+                f"在 Windows 系统中，OmniPack 正在使用的图形库及核心动态链接库（.pyd / .dll）已被操作系统内核加锁独占。\n"
+                f"如果在运行期间强行覆盖或删除这些文件，极易触发权限冲突（WinError 32 / 拒绝访问）并可能导致环境或包文件损坏。\n\n"
+                f"【建议操作方式】：\n"
+                f"请先关闭 OmniPack，然后在系统外部终端中执行{action_verb}。\n\n"
+                f"是否仍要强制在内置终端中尝试{action_verb}？"
+            )
+            reply = QMessageBox.warning(
+                self,
+                "宿主环境文件占用风险提示",
+                msg,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No
+            )
+            return reply == QMessageBox.Yes
+
+        return True
 
     def _update_all_in_env(self, env_path: str):
         env = self._find_env_by_path(self.pip_mgr.environments, env_path)
@@ -709,11 +1050,26 @@ class PipPanel(BasePanel):
             self.console.log_divider(f"UPDATE ALL in {env.name}")
             import uuid
             marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": outdated, "marker": marker})
-            cmd_list = self.pip_mgr.build_update_command(env, outdated)
+            real_outdated = [pkg.split(":", 1)[0] for pkg in outdated]
+            if not self._confirm_host_env_package_mutation(env, real_outdated, action="update"):
+                return
+            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": real_outdated, "marker": marker})
+            
+            cmd_lists = self.pip_mgr.build_update_command(env, outdated)
+            if cmd_lists and isinstance(cmd_lists[0], str):
+                cmd_lists = [cmd_lists]
+                
             from core.terminal.command_renderer import ShellCommandRenderer
             shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
-            cmd_str = ShellCommandRenderer.render(cmd_list, shell_name)
+            
+            cmd_strs = [ShellCommandRenderer.render(c, shell_name) for c in cmd_lists if c]
+            shell_lower = shell_name.lower()
+            is_pwsh = "powershell" in shell_lower or "pwsh" in shell_lower
+            is_posix = shell_lower in {"sh", "bash", "zsh", "fish", "dash"}
+            
+            connector = " ; " if (is_pwsh or is_posix) else " & "
+            cmd_str = connector.join(cmd_strs)
+            
             cmd_str = ShellCommandRenderer.append_marker(cmd_str, marker, shell_name, include_exit_code=True)
             ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
 
@@ -721,14 +1077,28 @@ class PipPanel(BasePanel):
         env = self._find_env_by_path(self.pip_mgr.environments, env_path)
         if env:
             real_name = pkg_name.split(":", 1)[0]
+            if not self._confirm_host_env_package_mutation(env, [real_name], action="update"):
+                return
             self.console.log_divider(f"UPDATE {real_name}")
             import uuid
             marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
             self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": [real_name], "marker": marker})
-            cmd_list = self.pip_mgr.build_update_command(env, [pkg_name])
+            
+            cmd_lists = self.pip_mgr.build_update_command(env, [pkg_name])
+            if cmd_lists and isinstance(cmd_lists[0], str):
+                cmd_lists = [cmd_lists]
+                
             from core.terminal.command_renderer import ShellCommandRenderer
             shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
-            cmd_str = ShellCommandRenderer.render(cmd_list, shell_name)
+            
+            cmd_strs = [ShellCommandRenderer.render(c, shell_name) for c in cmd_lists if c]
+            shell_lower = shell_name.lower()
+            is_pwsh = "powershell" in shell_lower or "pwsh" in shell_lower
+            is_posix = shell_lower in {"sh", "bash", "zsh", "fish", "dash"}
+            
+            connector = " ; " if (is_pwsh or is_posix) else " & "
+            cmd_str = connector.join(cmd_strs)
+            
             cmd_str = ShellCommandRenderer.append_marker(cmd_str, marker, shell_name, include_exit_code=True)
             ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
 
@@ -742,15 +1112,28 @@ class PipPanel(BasePanel):
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply == QMessageBox.Yes:
+                if not self._confirm_host_env_package_mutation(env, [real_name], action="remove"):
+                    return
                 self.console.log_divider(f"UNINSTALL {real_name}")
                 import uuid
                 marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
                 self._active_operations.append({"env_path": env.path, "type": "remove", "pkgs": [real_name], "marker": marker})
                 
-                cmd_list = self.pip_mgr.build_remove_command(env, [pkg_name])
+                cmd_lists = self.pip_mgr.build_remove_command(env, [pkg_name])
+                if cmd_lists and isinstance(cmd_lists[0], str):
+                    cmd_lists = [cmd_lists]
+                    
                 from core.terminal.command_renderer import ShellCommandRenderer
                 shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
-                cmd_str = ShellCommandRenderer.render(cmd_list, shell_name)
+                
+                cmd_strs = [ShellCommandRenderer.render(c, shell_name) for c in cmd_lists if c]
+                shell_lower = shell_name.lower()
+                is_pwsh = "powershell" in shell_lower or "pwsh" in shell_lower
+                is_posix = shell_lower in {"sh", "bash", "zsh", "fish", "dash"}
+                
+                connector = " ; " if (is_pwsh or is_posix) else " & "
+                cmd_str = connector.join(cmd_strs)
+                
                 cmd_str = ShellCommandRenderer.append_marker(cmd_str, marker, shell_name, include_exit_code=True)
                 ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
 
@@ -917,26 +1300,43 @@ class PipPanel(BasePanel):
         self.console.log_divider(f"BATCH UPDATE ({total} packages across {len(env_packages)} environments)")
         for key, pkg_names in env_packages.items():
             env = env_objects[key]
+            if not self._confirm_host_env_package_mutation(env, pkg_names, action="update"):
+                continue
             import uuid
             marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": pkg_names, "marker": marker})
-            cmd_list = self.pip_mgr.build_update_command(env, pkg_names)
+            real_pkg_names = [pkg.split(":", 1)[0] for pkg in pkg_names]
+            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": real_pkg_names, "marker": marker})
+            
+            cmd_lists = self.pip_mgr.build_update_command(env, pkg_names)
+            if cmd_lists and isinstance(cmd_lists[0], str):
+                cmd_lists = [cmd_lists]
+                
             from core.terminal.command_renderer import ShellCommandRenderer
             shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
-            cmd_str = ShellCommandRenderer.render(cmd_list, shell_name)
+            
+            cmd_strs = [ShellCommandRenderer.render(c, shell_name) for c in cmd_lists if c]
+            shell_lower = shell_name.lower()
+            is_pwsh = "powershell" in shell_lower or "pwsh" in shell_lower
+            is_posix = shell_lower in {"sh", "bash", "zsh", "fish", "dash"}
+            
+            connector = " ; " if (is_pwsh or is_posix) else " & "
+            cmd_str = connector.join(cmd_strs)
+            
             cmd_str = ShellCommandRenderer.append_marker(cmd_str, marker, shell_name, include_exit_code=True)
             ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
 
     def _build_update_targets(self, packages):
         targets = []
         for pkg in packages:
+            loc = pkg.metadata.get("location", "")
+            loc_suffix = f":{loc}" if loc else ""
             if getattr(pkg, "breaks_constraint", False):
                 safe_ver = str(getattr(pkg, "safe_update_version", "") or "").strip()
                 if not safe_ver:
                     continue
-                targets.append(f"{pkg.name}=={safe_ver}")
+                targets.append(f"{pkg.name}=={safe_ver}{loc_suffix}")
             else:
-                targets.append(pkg.name)
+                targets.append(f"{pkg.name}{loc_suffix}")
         return targets
 
     # ── Batch Remove ─────────────────────────────────────────────────────
@@ -947,7 +1347,14 @@ class PipPanel(BasePanel):
         for _env_path, card in self._env_cards.items():
             env = card.env
             if getattr(env, "is_scanned", False):
-                pkgs = [pkg.name for pkg in env.packages if getattr(pkg, "is_selected", False)]
+                pkgs = []
+                for pkg in env.packages:
+                    if getattr(pkg, "is_selected", False):
+                        loc = pkg.metadata.get("location", "")
+                        if loc:
+                            pkgs.append(f"{pkg.name}:{loc}")
+                        else:
+                            pkgs.append(pkg.name)
                 if pkgs:
                     key = self._path_key(env.path)
                     env_packages[key] = pkgs
@@ -967,13 +1374,28 @@ class PipPanel(BasePanel):
             self.console.log_divider(f"BATCH UNINSTALL ({total} packages across {len(env_packages)} environments)")
             for key, pkg_names in env_packages.items():
                 env = env_objects[key]
+                if not self._confirm_host_env_package_mutation(env, pkg_names, action="remove"):
+                    continue
                 import uuid
                 marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-                self._active_operations.append({"env_path": env.path, "type": "remove", "pkgs": pkg_names, "marker": marker})
-                cmd_list = self.pip_mgr.build_remove_command(env, pkg_names)
+                real_pkg_names = [pkg.split(":", 1)[0] for pkg in pkg_names]
+                self._active_operations.append({"env_path": env.path, "type": "remove", "pkgs": real_pkg_names, "marker": marker})
+                
+                cmd_lists = self.pip_mgr.build_remove_command(env, pkg_names)
+                if cmd_lists and isinstance(cmd_lists[0], str):
+                    cmd_lists = [cmd_lists]
+                    
                 from core.terminal.command_renderer import ShellCommandRenderer
                 shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
-                cmd_str = ShellCommandRenderer.render(cmd_list, shell_name)
+                
+                cmd_strs = [ShellCommandRenderer.render(c, shell_name) for c in cmd_lists if c]
+                shell_lower = shell_name.lower()
+                is_pwsh = "powershell" in shell_lower or "pwsh" in shell_lower
+                is_posix = shell_lower in {"sh", "bash", "zsh", "fish", "dash"}
+                
+                connector = " ; " if (is_pwsh or is_posix) else " & "
+                cmd_str = connector.join(cmd_strs)
+                
                 cmd_str = ShellCommandRenderer.append_marker(cmd_str, marker, shell_name, include_exit_code=True)
                 ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
 
@@ -1015,6 +1437,8 @@ class PipPanel(BasePanel):
 
                 card.refresh_requested.connect(self._refresh_single_env)
                 card.runtime_update_requested.connect(self._update_runtime_in_env)
+                card.download_updated_wheels_requested.connect(self._on_download_updated_wheels)
+                card.export_whl_urls_requested.connect(self._on_export_whl_urls)
                 card.update_all_requested.connect(self._update_all_in_env)
                 card.update_package_requested.connect(lambda p, c, e: self._start_pkg_update(p, e))
                 card.remove_package_requested.connect(self._start_pkg_remove)

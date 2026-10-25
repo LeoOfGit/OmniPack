@@ -41,8 +41,10 @@ def build_pip_source_args(config_mgr):
 
 def _parse_target_loc(target: str) -> tuple[str, str]:
     if ":" in target:
-        parts = target.split(":", 1)
-        return parts[0], parts[1]
+        parts = target.split(":")
+        pkg_name = parts[0]
+        loc = parts[1] if len(parts) > 1 else ""
+        return pkg_name, loc
     return target, ""
 
 
@@ -232,54 +234,89 @@ class PipManager(PackageManager):
         cmd.extend(args)
         return cmd
 
-    def build_remove_command(self, env: Environment, pkg_names: list[str]) -> list[str]:
+    def build_remove_command(self, env: Environment, pkg_names: list[str]) -> list[list[str]]:
         uv_path = get_uv_path(self.config_mgr)
         env_path = os.path.normpath(env.path)
         py_exe = resolve_python_executable(env)
         
-        real_names = []
-        use_user_target = False
-        for name in pkg_names:
-            pkg_name, loc = _parse_target_loc(name)
-            real_names.append(pkg_name)
-            if loc == "user":
-                use_user_target = True
-                
-        if use_user_target and env.type == "system":
-            from core.utils import get_user_site_packages
-            user_site = get_user_site_packages(py_exe)
-            args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
-        else:
-            args = ["--system", "--python", env_path] if env.type == "system" else ["--python", py_exe]
+        if env.type != "system":
+            real_names = []
+            for name in pkg_names:
+                pkg_name, _ = _parse_target_loc(name)
+                real_names.append(pkg_name)
+            return [[uv_path, "pip", "uninstall"] + real_names + ["--python", py_exe]]
             
-        cmd = [uv_path, "pip", "uninstall"] + real_names + args
-        return cmd
+        sys_pkgs = []
+        user_pkgs = []
+        for name in pkg_names:
+            pkg_name, loc = _parse_target_loc(name)
+            if not loc:
+                for p in getattr(env, "packages", []):
+                    if p.name == pkg_name or getattr(p, "norm_name", "") == pkg_name:
+                        loc = p.metadata.get("location", "")
+                        break
+            if loc == "user":
+                user_pkgs.append(pkg_name)
+            else:
+                sys_pkgs.append(pkg_name)
+                
+        commands = []
+        if sys_pkgs:
+            args = ["--system", "--python", env_path]
+            commands.append([uv_path, "pip", "uninstall"] + sys_pkgs + args)
+        if user_pkgs:
+            commands.append([py_exe, "-m", "pip", "uninstall", "-y"] + user_pkgs)
+            
+        return commands
 
-    def build_update_command(self, env: Environment, pkg_names: list[str]) -> list[str]:
+    def build_update_command(self, env: Environment, pkg_names: list[str]) -> list[list[str]]:
         uv_path = get_uv_path(self.config_mgr)
         env_path = os.path.normpath(env.path)
         py_exe = resolve_python_executable(env)
         
-        real_names = []
-        use_user_target = False
+        if env.type != "system":
+            real_names = []
+            for name in pkg_names:
+                pkg_name, _ = _parse_target_loc(name)
+                real_names.append(pkg_name)
+            return [[uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + real_names + ["--python", py_exe]]
+            
+        sys_pkgs = []
+        user_pkgs = []
         for name in pkg_names:
             pkg_name, loc = _parse_target_loc(name)
-            real_names.append(pkg_name)
+            base_pkg_name = pkg_name.split("==", 1)[0] if "==" in pkg_name else pkg_name
+            if not loc:
+                for p in getattr(env, "packages", []):
+                    if p.name == base_pkg_name or getattr(p, "norm_name", "") == base_pkg_name:
+                        loc = p.metadata.get("location", "")
+                        break
             if loc == "user":
-                use_user_target = True
+                user_pkgs.append(pkg_name)
+            else:
+                sys_pkgs.append(pkg_name)
                 
         from core.utils import is_admin
-        if env.type == "system" and (use_user_target or not is_admin()):
+        commands = []
+        
+        if sys_pkgs:
+            if not is_admin():
+                from core.utils import get_user_site_packages
+                user_site = get_user_site_packages(py_exe)
+                args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
+            else:
+                args = ["--system", "--python", env_path]
+            commands.append([uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + sys_pkgs + args)
+            
+        if user_pkgs:
             from core.utils import get_user_site_packages
             user_site = get_user_site_packages(py_exe)
             args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
-        else:
-            args = ["--system", "--python", env_path] if env.type == "system" else ["--python", py_exe]
+            commands.append([uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + user_pkgs + args)
             
-        cmd = [uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + real_names + args
-        return cmd
+        return commands
 
-    def update_runtime(self, env: Environment):
+    def update_runtime(self, env: Environment) -> "RuntimeUpdateWorker":
         worker = RuntimeUpdateWorker(env)
         worker.log_msg.connect(self.log_msg)
         worker.log_batch.connect(self.log_batch)
@@ -294,13 +331,71 @@ class PipManager(PackageManager):
 
         worker.finished.connect(on_finished)
         worker.start()
+        return worker
+
+    def download_updated_wheels(self, env: Environment, packages: list, dest_dir: str) -> "DownloadWheelsWorker":
+        pkg_specs = []
+        for p in packages:
+            latest = getattr(p, "latest_version", "")
+            name = getattr(p, "name", "")
+            if name and latest:
+                pkg_specs.append(f"{name}=={latest}")
+            elif name:
+                pkg_specs.append(name)
+
+        uv_path = get_uv_path(self.config_mgr)
+        source_args = build_pip_source_args(self.config_mgr)
+        worker = DownloadWheelsWorker(
+            env=env,
+            pkg_specs=pkg_specs,
+            dest_dir=dest_dir,
+            source_args=source_args,
+            uv_path=uv_path,
+            proxy_settings=getattr(self.config_mgr.config, "proxy_settings", {}) or {},
+        )
+        worker.log_msg.connect(self.log_msg)
+        worker.log_batch.connect(self.log_batch)
+        self._active_workers.append(worker)
+
+        def on_finished():
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+            self.download_wheels_done.emit(env.path, pkg_specs, dest_dir, worker.success)
+
+        worker.finished.connect(on_finished)
+        worker.start()
+        return worker
 
     update_done = Signal(str, str, bool) # env_path, pkg_name, success
     batch_update_done = Signal(str, list, bool) # env_path, pkg_names, success
     remove_done = Signal(str, str, bool) # env_path, pkg_name, success
     install_done = Signal(str, str, bool) # env_path, pkg_names, success
+    download_wheels_done = Signal(str, list, str, bool) # env_path, pkg_specs, dest_dir, success
+    export_wheels_urls_done = Signal(str, list, str, bool) # env_path, urls, output_file, success
     runtime_update_done = Signal(str, bool, str, bool, str)
     # env_path, success, message, winget_failed, target_version
+
+    def export_updated_wheels_urls(self, env: Environment, packages: list, output_file: str) -> "ExportWhlUrlsWorker":
+        source_args = build_pip_source_args(self.config_mgr)
+        worker = ExportWhlUrlsWorker(
+            env=env,
+            packages=packages,
+            output_file=output_file,
+            source_args=source_args,
+            proxy_settings=getattr(self.config_mgr.config, "proxy_settings", {}) or {},
+        )
+        worker.log_msg.connect(self.log_msg)
+        worker.log_batch.connect(self.log_batch)
+        self._active_workers.append(worker)
+
+        def on_finished():
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+            self.export_wheels_urls_done.emit(env.path, worker.urls, output_file, worker.success)
+
+        worker.finished.connect(on_finished)
+        worker.start()
+        return worker
 
 
 
@@ -582,8 +677,15 @@ class ScanWorker(BaseCmdWorker):
             
             if not os.path.exists(py_exe):
                 self._log(f"Error: Python executable not found at {py_exe}", "error")
+                self.env.is_broken = True
+                self.env.broken_reason = "Python executable not found"
+                self.env.is_scanned = True
+                self.env_scanned.emit(self.env)
+                self._flush_logs()
                 return
 
+            self.env.is_broken = False
+            self.env.broken_reason = ""
             # 1. Version Check
             ver_cmd = [py_exe, "--version"]
             res = self._run_command(ver_cmd, capture_output=True)
@@ -666,6 +768,10 @@ class ScanWorker(BaseCmdWorker):
                 system_pkgs = parse_packages_to_list(res.stdout, source_type="system", install_path=system_site_path)
                 self._log(f"Loaded JSON for {len(system_pkgs)} system packages.", "stdout")
                 pkgs.extend(system_pkgs)
+            else:
+                if "Failed to query Python interpreter" in (res.stderr or "") or res.returncode != 0:
+                    self.env.is_broken = True
+                    self.env.broken_reason = "Python interpreter error"
 
             # Dual-path scanning: include user-site packages for system environments
             if self.env.type == "system":
@@ -811,6 +917,9 @@ class ScanWorker(BaseCmdWorker):
 class RuntimeUpdateWorker(BaseCmdWorker):
     """Worker to update Python runtime itself (not packages)."""
 
+    progress_changed = Signal(int, int, int, float, float)  # step_idx, downloaded, total, speed, eta
+    step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
+
     def __init__(self, env: Environment):
         super().__init__()
         self.env = env
@@ -818,13 +927,22 @@ class RuntimeUpdateWorker(BaseCmdWorker):
         self.winget_failed = False
         self.target_version = ""
 
+    def _is_winget_cmd(self, cmd: list[str]) -> bool:
+        return bool(cmd) and os.path.basename(str(cmd[0])).lower() in {"winget", "winget.exe"}
+
+    def _parse_winget_failure_reason(self, result) -> str:
+        output = ((getattr(result, "stdout", "") or "") + "\n" + (getattr(result, "stderr", "") or "")).lower()
+        if "no installed package found" in output:
+            return "No installed package found matching input criteria in winget"
+        if "no package found" in output:
+            return "Package not found in configured winget sources"
+        if "failed when opening source" in output or "0x8d15000f" in output:
+            return "winget source unavailable"
+        return "winget command failed"
+
     def _detect_winget_failure(self, result, cmd: list[str]) -> bool:
-        """Return True if the failure looks like a winget source issue."""
-        is_winget_cmd = os.path.basename(str(cmd[0])).lower() in {"winget", "winget.exe"}
-        if not is_winget_cmd:
-            return False
-        combined = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
-        return "failed when opening source" in combined or "0x8d15000f" in combined
+        """Return True if the failure is a winget failure that can fall back to the official installer."""
+        return self._is_winget_cmd(cmd)
 
     def run(self):
         try:
@@ -844,12 +962,23 @@ class RuntimeUpdateWorker(BaseCmdWorker):
             )
             if not commands:
                 self.success = False
+                self.winget_failed = True
                 self.result_message = reason or "No runnable command for Python runtime update."
                 self._log(self.result_message, "error")
                 return
 
             multi_step = len(commands) > 1
+            total_steps = len(commands)
             for i, cmd in enumerate(commands):
+                step_name = "Upgrade Sys Python"
+                if "venv" in cmd and "--upgrade" in cmd:
+                    step_name = "Upgrade Venv"
+                elif "winget" in cmd:
+                    step_name = "Upgrade Sys Python"
+                
+                self.step_changed.emit(i + 1, step_name, total_steps)
+                self.progress_changed.emit(i + 1, 0, 0, 0.0, 0.0)
+
                 if multi_step:
                     if i == 0:
                         self._log("Step 1/2: Updating system Python via winget...", "system")
@@ -857,6 +986,16 @@ class RuntimeUpdateWorker(BaseCmdWorker):
                         self._log("Step 2/2: Upgrading virtual environment...", "system")
 
                 result = self._run_command(cmd, capture_output=True)
+
+                # If winget upgrade failed because the package is not tracked as installed by winget,
+                # retry automatically with `winget install` to perform an in-place upgrade.
+                if self._is_winget_cmd(cmd) and not self.success and "upgrade" in cmd:
+                    combined_err = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
+                    if "no installed package found" in combined_err:
+                        self._log("No installed package tracked by winget. Retrying with winget install...", "system")
+                        install_cmd = list(cmd)
+                        install_cmd[install_cmd.index("upgrade")] = "install"
+                        result = self._run_command(install_cmd, capture_output=True)
 
                 # Detect silent file-lock failures during venv upgrade
                 if "venv" in cmd and "--upgrade" in cmd:
@@ -873,21 +1012,19 @@ class RuntimeUpdateWorker(BaseCmdWorker):
 
                 if not self.success:
                     if i == 0 and multi_step:
-                        if self._detect_winget_failure(result, cmd):
-                            self.winget_failed = True
-                            self._log("✗ winget source unavailable — installer fallback available", "stderr")
-                        else:
-                            self._log(
-                                "System Python winget update returned non-zero "
-                                "(may already be current). Proceeding with venv upgrade...",
-                                "stderr",
-                            )
+                        self.winget_failed = True
+                        reason = self._parse_winget_failure_reason(result)
+                        self._log(
+                            f"System Python winget update returned non-zero ({reason}). Proceeding with venv upgrade...",
+                            "stderr",
+                        )
                         self.success = True  # reset for next step
                         continue
                     if self._detect_winget_failure(result, cmd):
                         self.winget_failed = True
-                        self.result_message = "winget source unavailable."
-                        self._log(f"✗ winget failed — installer fallback available", "stderr")
+                        reason = self._parse_winget_failure_reason(result)
+                        self.result_message = f"winget update failed: {reason}."
+                        self._log(f"✗ {self.result_message} — installer fallback available", "stderr")
                     else:
                         self.result_message = f"Python runtime update command failed."
                         self._log(f"✗ {self.result_message}", "error")
@@ -1053,13 +1190,10 @@ class RemoveWorker(BaseCmdWorker):
                             break
             
             if is_user_package:
-                from core.utils import get_user_site_packages
-                user_site = get_user_site_packages(py_exe)
-                args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
+                cmd = [py_exe, "-m", "pip", "uninstall", "-y", pkg_name]
             else:
                 args = ["--system", "--python", env_path] if self.env.type == "system" else ["--python", py_exe]
-            
-            cmd = [uv_path, "pip", "uninstall", pkg_name] + args
+                cmd = [uv_path, "pip", "uninstall", pkg_name] + args
             
             self._run_command(cmd)
             
@@ -1119,5 +1253,155 @@ class InstallWorker(BaseCmdWorker):
         except Exception as e:
             self._log(f"Error during install: {e}", "error")
             self.success = False
+        finally:
+            self._flush_logs()
+
+
+class DownloadWheelsWorker(BaseCmdWorker):
+    """Worker to download .whl files for outdated packages using configured PyPI index."""
+
+    def __init__(self, env: Environment, pkg_specs: list, dest_dir: str, source_args=None, uv_path="uv", proxy_settings=None):
+        super().__init__()
+        self.env = env
+        self.pkg_specs = list(pkg_specs or [])
+        self.dest_dir = dest_dir
+        self.source_args = list(source_args or [])
+        self.uv_path = uv_path
+        self.proxy_settings = proxy_settings or {}
+
+    def run(self):
+        try:
+            names = ", ".join(self.pkg_specs)
+            self._log(f"Downloading wheels for {names} into {self.dest_dir}...", "system")
+            uv_path = self.uv_path
+            py_exe = resolve_python_executable(self.env)
+
+            # Prefer uv pip download
+            cmd = [uv_path, "pip", "download", "--dest", self.dest_dir] + self.source_args + self.pkg_specs + ["--python", py_exe]
+            res = self._run_command(cmd, capture_output=True)
+
+            if not self.success:
+                # Fallback to python -m pip download
+                self._log("uv pip download failed, attempting python -m pip download fallback...", "stderr")
+                fallback_cmd = [py_exe, "-m", "pip", "download", "-d", self.dest_dir] + self.source_args + self.pkg_specs
+                res = self._run_command(fallback_cmd, capture_output=True)
+
+            if self.success:
+                self._log(f"✓ Successfully downloaded wheel(s) for {len(self.pkg_specs)} package(s) into {self.dest_dir}", "success")
+            else:
+                self._log(f"✗ Failed to download wheels into {self.dest_dir}", "error")
+
+        except Exception as e:
+            self._log(f"Error during wheel download: {e}", "error")
+            self.success = False
+        finally:
+            self._flush_logs()
+
+
+class ExportWhlUrlsWorker(BaseCmdWorker):
+    """Worker to resolve and export .whl download URLs for outdated packages to a txt file."""
+
+    def __init__(self, env: Environment, packages: list, output_file: str, source_args=None, proxy_settings=None):
+        super().__init__()
+        self.env = env
+        self.packages = list(packages or [])
+        self.output_file = output_file
+        self.source_args = list(source_args or [])
+        self.proxy_settings = proxy_settings or {}
+        self.urls = []
+
+    def run(self):
+        import urllib.parse
+        import urllib.request
+        from core.source_profiles import PYPI_OFFICIAL_INDEX
+
+        try:
+            self._log(f"Resolving whl URLs for {len(self.packages)} package(s)...", "system")
+
+            index_url = PYPI_OFFICIAL_INDEX
+            if self.source_args:
+                for i, arg in enumerate(self.source_args):
+                    if arg == "--index-url" and i + 1 < len(self.source_args):
+                        index_url = self.source_args[i + 1]
+                        break
+            index_url = index_url.rstrip("/")
+            is_official = "pypi.org" in index_url.lower()
+
+            for pkg in self.packages:
+                name = getattr(pkg, "name", "")
+                version = getattr(pkg, "latest_version", "")
+                if not name:
+                    continue
+
+                pkg_urls = []
+                # 1. Try PyPI JSON API
+                try:
+                    api_url = f"https://pypi.org/pypi/{name}/{version}/json" if version else f"https://pypi.org/pypi/{name}/json"
+                    with proxy_urlopen(api_url, timeout=5, proxy_settings=self.proxy_settings, headers={"User-Agent": "OmniPack"}) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        urls_list = data.get("urls", [])
+                        if not urls_list and version and "releases" in data:
+                            urls_list = data["releases"].get(version, [])
+                        for u in urls_list:
+                            fn = u.get("filename", "")
+                            download_url = u.get("url", "")
+                            if fn.endswith(".whl") and download_url:
+                                pkg_urls.append(download_url)
+                except Exception as err:
+                    self._log(f"PyPI API query fallback for {name}: {err}", "stderr")
+
+                # 2. Fallback to Simple HTML/JSON index if needed
+                if not pkg_urls:
+                    try:
+                        simple_url = f"{index_url}/{name}/"
+                        with proxy_urlopen(
+                            simple_url, 
+                            timeout=5, 
+                            proxy_settings=self.proxy_settings,
+                            headers={"Accept": "application/vnd.pypi.simple.v1+json, text/html;q=0.1", "User-Agent": "OmniPack"}
+                        ) as resp:
+                            content_type = resp.getheader("Content-Type", "")
+                            raw_data = resp.read()
+                            if "json" in content_type:
+                                data = json.loads(raw_data.decode("utf-8"))
+                                for f in data.get("files", []):
+                                    fn = f.get("filename", "")
+                                    furl = f.get("url", "")
+                                    if fn.endswith(".whl"):
+                                        if not version or (version in fn):
+                                            full_url = urllib.parse.urljoin(simple_url, furl)
+                                            pkg_urls.append(full_url)
+                            else:
+                                html = raw_data.decode("utf-8", errors="ignore")
+                                links = re.findall(r'<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>([^<]+)</a>', html, re.IGNORECASE)
+                                for href, text in links:
+                                    fn = text.strip() or os.path.basename(href.split("#")[0])
+                                    if fn.endswith(".whl"):
+                                        if not version or (version in fn):
+                                            full_url = urllib.parse.urljoin(simple_url, href)
+                                            pkg_urls.append(full_url)
+                    except Exception as err:
+                        self._log(f"Simple index query failed for {name}: {err}", "stderr")
+
+                if pkg_urls:
+                    self.urls.extend(pkg_urls)
+                    self._log(f"✓ Found {len(pkg_urls)} whl URL(s) for {name}" + (f" {version}" if version else ""), "success")
+                else:
+                    self._log(f"⚠️ Could not resolve whl URL for {name}", "stderr")
+
+            if self.urls:
+                os.makedirs(os.path.dirname(os.path.abspath(self.output_file)), exist_ok=True)
+                with open(self.output_file, "w", encoding="utf-8") as f:
+                    for u in self.urls:
+                        f.write(u + "\n")
+                self.success = True
+                self._log(f"✓ Exported {len(self.urls)} whl URL(s) to {self.output_file}", "success")
+            else:
+                self.success = False
+                self._log(f"✗ Failed to resolve any whl URLs", "error")
+
+        except Exception as exc:
+            self.success = False
+            self._log(f"Error during whl URLs export: {exc}", "error")
         finally:
             self._flush_logs()

@@ -5,6 +5,7 @@ dist/
 !.devin/
 __pycache__/
 History/
+tests/
 clean_cache.py
 GitHub.pyw
 omnipack_config.json
@@ -12,3 +13,8 @@ packaging_ignore.txt
 
 # FreeFileSync Database
 sync.ffs_db
+
+# venv_relaunch.py build artifacts (auto-rebuilt from scripts/dynlaunch.c)
+scripts/dynlaunch_template.exe
+scripts/*.obj
+scripts/*.pdb

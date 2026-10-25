@@ -20,8 +20,10 @@ from core.winget_helpers import find_uninstall_location
 from managers.base_worker import BaseCmdWorker
 
 class WingetInstallerWorker(BaseCmdWorker):
-    """Download and run the WinGet installer from GitHub."""
+    """Download and run the WinGet installer from GitHub with precise progress tracking."""
     installer_done = Signal(bool, str)
+    progress_changed = Signal(int, int, int, float, float)  # step_idx, downloaded, total, speed, eta
+    step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
 
     def __init__(self, proxy_settings=None):
         super().__init__()
@@ -29,26 +31,235 @@ class WingetInstallerWorker(BaseCmdWorker):
 
     def run(self):
         try:
-            self._log("Downloading WinGet from GitHub...", "system")
-            from core.runtime_update import install_winget
+            self._log("Initiating WinGet installation/upgrade...", "system")
             
-            def _progress(msg):
-                self._log(msg, "system")
-
-            success, err = install_winget(
-                proxy_settings=self.proxy_settings,
-                log_callback=_progress
-            )
+            # Step 1: Fetch Release
+            self.step_changed.emit(1, "Fetch Release", 4)
+            self.progress_changed.emit(1, 0, 0, 0.0, 0.0)
+            self._log("Fetching latest WinGet release info from GitHub API...", "system")
             
-            if not success:
+            import json
+            from core.network_proxy import urlopen
+            
+            api_url = "https://api.github.com/repos/microsoft/winget-cli/releases/latest"
+            headers = {"User-Agent": "OmniPack"}
+            msix_url = None
+            try:
+                with urlopen(api_url, headers=headers, proxy_settings=self.proxy_settings, force_proxy=True) as resp:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    for asset in data.get("assets", []):
+                        if asset.get("name", "").endswith(".msixbundle"):
+                            msix_url = asset.get("browser_download_url")
+                            break
+            except Exception as e:
                 self.success = False
-                self._log(f"✗ Installation failed: {err}", "error")
-                self.installer_done.emit(False, err)
+                self._log(f"✗ Failed to fetch GitHub release info: {e}", "error")
+                self.installer_done.emit(False, f"Failed to fetch GitHub release info: {e}")
                 return
 
-            self.success = True
-            self._log("✓ WinGet installation completed successfully", "success")
-            self.installer_done.emit(True, "")
+            if not msix_url:
+                self.success = False
+                self._log("✗ Could not find .msixbundle asset in the latest WinGet release.", "error")
+                self.installer_done.emit(False, "Could not find .msixbundle asset in the latest WinGet release.")
+                return
+
+            self._log(f"✓ Found latest WinGet release URL: {msix_url}", "success")
+
+            # Step 2: Download Pkg
+            self.step_changed.emit(2, "Download Pkg", 4)
+            self.progress_changed.emit(2, 0, 0, 0.0, 0.0)
+            
+            import tempfile
+            import time
+            
+            temp_dir = os.path.join(tempfile.gettempdir(), "OmniPack_WinGet")
+            os.makedirs(temp_dir, exist_ok=True)
+            
+            vclibs_url = "https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx"
+            uixaml_url = "https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.x64.appx"
+            
+            downloads = [
+                {"url": vclibs_url, "path": os.path.join(temp_dir, "vclibs.appx")},
+                {"url": uixaml_url, "path": os.path.join(temp_dir, "uixaml.appx")},
+                {"url": msix_url, "path": os.path.join(temp_dir, "winget.msixbundle")},
+            ]
+            
+            # Default fallback sizes: VCLibs ~ 16MB, UIXaml ~ 3MB, WinGet ~ 35MB
+            file_sizes = [16_000_000, 3_000_000, 35_000_000]
+            
+            self._log("Resolving package file sizes...", "system")
+            # Connect to get real content-lengths if possible
+            for i, item in enumerate(downloads):
+                url = item["url"]
+                try:
+                    with urlopen(url, headers=headers, proxy_settings=self.proxy_settings, force_proxy=True) as resp:
+                        size = int(resp.headers.get("Content-Length", 0))
+                        if size > 0:
+                            file_sizes[i] = size
+                except Exception as e:
+                    self._log(f"Warning: Could not fetch Content-Length for {os.path.basename(item['path'])}: {e}", "system")
+            
+            total_bytes = sum(file_sizes)
+            self._log(f"Total download size: {total_bytes / 1_048_576:.2f} MB", "system")
+            
+            start_time = time.monotonic()
+            last_downloaded = 0
+            last_time = start_time
+            
+            def _report_progress(downloaded_in_file, file_index):
+                nonlocal last_downloaded, last_time
+                current_total_downloaded = sum(file_sizes[:file_index]) + downloaded_in_file
+                
+                now = time.monotonic()
+                elapsed = now - start_time
+                interval_time = now - last_time
+                
+                if interval_time > 0:
+                    speed = (current_total_downloaded - last_downloaded) / interval_time
+                else:
+                    speed = current_total_downloaded / elapsed if elapsed > 0 else 0.0
+                    
+                eta = (total_bytes - current_total_downloaded) / speed if speed > 0 and total_bytes > 0 else 0.0
+                self.progress_changed.emit(2, current_total_downloaded, total_bytes, speed, eta)
+                
+                last_downloaded = current_total_downloaded
+                last_time = now
+            
+            # Start sequential downloading
+            for i, item in enumerate(downloads):
+                url = item["url"]
+                dest = item["path"]
+                filename = os.path.basename(dest)
+                self._log(f"Downloading {filename}...", "system")
+                
+                try:
+                    with urlopen(url, headers=headers, proxy_settings=self.proxy_settings, force_proxy=True) as resp:
+                        size = int(resp.headers.get("Content-Length", 0))
+                        if size > 0:
+                            diff = size - file_sizes[i]
+                            file_sizes[i] = size
+                            total_bytes += diff
+                            
+                        downloaded = 0
+                        with open(dest, "wb") as f:
+                            while True:
+                                chunk = resp.read(1_048_576)  # 1MB chunk
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                _report_progress(downloaded, i)
+                    self._log(f"✓ Downloaded {filename}", "success")
+                except Exception as e:
+                    self.success = False
+                    self._log(f"✗ Failed to download {filename}: {e}", "error")
+                    self.installer_done.emit(False, f"Failed to download {filename}: {e}")
+                    return
+
+            self._log("✓ All packages downloaded successfully", "success")
+
+            # Step 3: Verify Signature
+            self.step_changed.emit(3, "Verify Signature", 4)
+            self.progress_changed.emit(3, 0, 0, 0.0, 0.0)
+            self._log("Verifying package signatures...", "system")
+            
+            from core.terminal.command_renderer import ShellCommandRenderer
+            
+            for item in downloads:
+                dest = item["path"]
+                filename = os.path.basename(dest)
+                quoted_dest = ShellCommandRenderer._pwsh_quote(dest)
+                
+                pwsh_script = f"$sig = Get-AuthenticodeSignature -LiteralPath {quoted_dest}; if ($sig.Status -eq 'Valid') {{ Write-Output $sig.SignerCertificate.Subject }}"
+                res = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-Command", pwsh_script],
+                    capture_output=True,
+                    text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                )
+                subject = res.stdout.strip()
+                if not subject:
+                    self.success = False
+                    self._log(f"✗ Security Error: {filename} has an invalid or missing signature.", "error")
+                    self.installer_done.emit(False, f"Security Error: {filename} has an invalid or missing signature.")
+                    return
+                self._log(f"✓ {filename} signature valid: {subject[:60]}...", "success")
+
+            # Step 4: System Install
+            self.step_changed.emit(4, "System Install", 4)
+            self.progress_changed.emit(4, 0, 0, 0.0, 0.0)
+            self._log("Installing packages (requires UWP deployment permissions)...", "system")
+            
+            # Construct PowerShell script to install
+            vclibs_path = downloads[0]["path"]
+            uixaml_path = downloads[1]["path"]
+            msix_path = downloads[2]["path"]
+            
+            install_script = f"""
+            $vclibs = {ShellCommandRenderer._pwsh_quote(vclibs_path)}
+            $uixaml = {ShellCommandRenderer._pwsh_quote(uixaml_path)}
+            $winget = {ShellCommandRenderer._pwsh_quote(msix_path)}
+
+            try {{
+                Write-Output "Deploying VCLibs..."
+                Add-AppxPackage -Path $vclibs -ErrorAction Continue
+            }} catch {{
+                Write-Warning "VCLibs installation warning: $_"
+            }}
+
+            try {{
+                Write-Output "Deploying UI.Xaml..."
+                Add-AppxPackage -Path $uixaml -ErrorAction Continue
+            }} catch {{
+                Write-Warning "UI.Xaml installation warning: $_"
+            }}
+
+            try {{
+                Write-Output "Deploying WinGet (App Installer)..."
+                Add-AppxPackage -Path $winget -ErrorAction Stop
+                Write-Output "WinGet installation completed."
+            }} catch {{
+                Write-Error $_.Exception.Message
+                exit 1
+            }}
+            """
+            
+            script_path = os.path.join(temp_dir, "install_winget.ps1")
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(install_script)
+                
+            from core.network_proxy import merge_env_for_command
+            env = merge_env_for_command(["powershell.exe"], proxy_settings=self.proxy_settings)
+            
+            process = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                env=env
+            )
+            
+            for line in process.stdout:
+                clean_line = line.strip()
+                if clean_line:
+                    self._log(clean_line, "system")
+                    
+            process.wait()
+            try:
+                os.remove(script_path)
+            except OSError:
+                pass
+                
+            if process.returncode == 0:
+                self.success = True
+                self._log("✓ WinGet installation/upgrade completed successfully", "success")
+                self.installer_done.emit(True, "")
+            else:
+                self.success = False
+                self._log("✗ Installation script exited with error", "error")
+                self.installer_done.emit(False, "Installation script exited with error")
+
         except Exception as exc:
             self.success = False
             self._log(f"✗ Installer error: {exc}", "error")
@@ -102,9 +313,33 @@ class WingetPanel(BasePanel):
         self._installer_worker.log_msg.connect(self._log)
         self._installer_worker.log_batch.connect(self._log_batch)
         self._installer_worker.installer_done.connect(self._on_installer_done)
+
+        self.task_monitor.start_task(
+            task_name="Install WinGet",
+            total_steps=4,
+            step_names=["Fetch Release", "Download Pkg", "Verify Signature", "System Install"],
+            escape_url="https://github.com/microsoft/winget-cli/releases/latest"
+        )
+
+        self._installer_worker.step_changed.connect(
+            lambda step_idx, step_name, total_steps: self.task_monitor.update_progress(
+                step_idx, 0, 0, 0, 0
+            )
+        )
+        self._installer_worker.progress_changed.connect(
+            lambda step_idx, downloaded, total, speed, eta: self.task_monitor.update_progress(
+                step_idx, downloaded, total, speed, eta
+            )
+        )
+
         self._installer_worker.start()
 
     def _on_installer_done(self, success: bool, message: str):
+        if success:
+            self.task_monitor.finish_task(success=True)
+        else:
+            self.task_monitor.finish_task(success=False, message=message)
+
         if hasattr(self, "setup_widget"):
             self.setup_widget.reset_state()
             
@@ -118,6 +353,7 @@ class WingetPanel(BasePanel):
         self.winget_mgr.log_msg.connect(self._log)
         self.winget_mgr.log_batch.connect(self._log_batch)
         self.winget_mgr.env_scanned.connect(self._on_env_scanned)
+        self.winget_mgr.scan_step_changed.connect(self._on_scan_step_changed)
         self.winget_mgr.pin_done.connect(self._on_pin_done)
         self.winget_mgr.pin_state_ready.connect(self._on_pin_state_ready)
         if hasattr(self.terminal, "pty_output_ready"):
@@ -136,46 +372,23 @@ class WingetPanel(BasePanel):
         self._log("Starting WinGet scan...", "system")
         self.refresh_btn.setEnabled(False)
 
-        # 稳健的 WinGet 代理自愈和首次状态确保机制
-        if os.name == "nt" and not getattr(self, "_first_winget_settings_ensured", False):
-            self._first_winget_settings_ensured = True
-            proxy_cfg = getattr(self.config_mgr.config, "proxy_settings", {}) or {}
-            enabled = proxy_cfg.get("enabled", False)
-            targets = proxy_cfg.get("targets", {})
-            winget_proxy_checked = enabled and targets.get("winget", False)
-            
-            if winget_proxy_checked:
-                self._log("WinGet proxy is configured as ENABLED. Ensuring WinGet settings are active...", "system")
-                self._log("Executing: winget settings --enable ProxyCommandLineOptions", "system")
-                
-                from ui.panels.winget_settings_page import WingetTaskWorker
-                w_settings = getattr(self.config_mgr.config, "winget_settings", {}) or {}
-                w_path = w_settings.get("winget_path", "") if isinstance(w_settings, dict) else ""
-                
-                worker = WingetTaskWorker(
-                    "enable-proxy",
-                    proxy_cfg,
-                    winget_path=w_path
-                )
-                
-                def on_init_proxy_done(task_name, payload, error):
-                    if error:
-                        self._log(f"Failed to ensure WinGet ProxyCommandLineOptions enabled: {error}", "error")
-                    else:
-                        self._log("WinGet ProxyCommandLineOptions ensured and enabled successfully on panel start.", "success")
-                
-                worker.finished_task.connect(on_init_proxy_done)
-                worker.finished.connect(lambda w=worker: self._init_proxy_workers.discard(w))
-                worker.finished.connect(worker.deleteLater)
-                self._init_proxy_workers.add(worker)
-                worker.start()
-
         try:
             self.winget_mgr.invalidate_scan_cache()
 
             self._clear_env_card_widgets()
             self.winget_mgr.reload_envs()
             envs = self.winget_mgr.list_environments()
+
+            self._total_scan_count = 2
+            self._scanned_envs_count = 0
+
+            self.task_monitor.start_task(
+                task_name="Scan WinGet",
+                total_steps=2,
+                step_names=["Scan Installed", "Check Upgrades"],
+                escape_url=""
+            )
+            self.task_monitor.update_progress(1, 0, 0, 0.0, 0.0)
             
             force_show = getattr(self.config_mgr.config, "force_show_setup", False)
             if force_show:
@@ -221,12 +434,25 @@ class WingetPanel(BasePanel):
             self.refresh_btn.setEnabled(True)
 
     def _on_env_scanned(self, env):
+        self._scanned_envs_count = 2
+        total_scans = 2
+        self.task_monitor.update_progress(
+            current_step=2,
+            downloaded=2,
+            total=2,
+            speed=0.0,
+            eta=0.0
+        )
         self._refresh_duplicate_markers()
         norm_key = self._path_key(env.path)
         if norm_key in self._env_cards:
             card = self._env_cards[norm_key]
             card.update_ui()
             self._apply_outdated_state_to_card(card)
+        self.refresh_btn.setEnabled(True)
+        
+        if self._scanned_envs_count >= total_scans:
+            self.task_monitor.finish_task(success=True)
         for key, card in self._env_cards.items():
             if key != norm_key:
                 card.update_ui()
@@ -234,6 +460,7 @@ class WingetPanel(BasePanel):
 
     def _check_all_tasks_done(self):
         if not self.winget_mgr._active_workers:
+            self.task_monitor.finish_task(success=True)
             self.refresh_btn.setEnabled(True)
             self._log("All tasks completed.", "system")
             self._update_status_counts()
@@ -267,6 +494,8 @@ class WingetPanel(BasePanel):
                     env = self._find_env_by_path(self.winget_mgr.environments, op["env_path"])
                     if env:
                         if exit_code != 0:
+                            if exit_code in (-2147024864, 2147942432):
+                                self._log("File access violation (0x80070020): Another process is currently using these files. Please close running applications (e.g. Git, IDEs, or background daemons) and try again.", "error")
                             self._log(f"Command failed with exit code {exit_code}. Doing full refresh instead of optimistic.", "error")
                         self._refresh_single_env(env.path)
                 except Exception as e:
@@ -308,6 +537,28 @@ class WingetPanel(BasePanel):
             cmd = f"{primary} || {fallback}"
         else:
             cmd = f"{primary} || {fallback}"
+        return ShellCommandRenderer.append_marker(cmd, marker, shell_name, include_exit_code=True)
+
+    def _build_manifest_update_terminal_command(self, env, package_spec: dict, manifest_path: str, marker: str) -> str:
+        from core.terminal.command_renderer import ShellCommandRenderer
+        shell_name = (
+            os.path.basename(self.terminal._resolve_shell()).lower()
+            if hasattr(self.terminal, "_resolve_shell")
+            else "cmd.exe"
+        )
+        manifest_cmd = ShellCommandRenderer.render(self.winget_mgr.build_manifest_install_command(env, manifest_path, package_spec), shell_name)
+        primary = ShellCommandRenderer.render(self.winget_mgr.build_update_command(env, package_spec), shell_name)
+        fallback = ShellCommandRenderer.render(self.winget_mgr.build_update_fallback_install_command(env, package_spec), shell_name)
+
+        is_pwsh = "powershell" in shell_name or "pwsh" in shell_name
+        is_posix = shell_name in {"sh", "bash", "zsh", "fish", "dash"}
+
+        if is_pwsh:
+            cmd = f"{manifest_cmd}; if ($LASTEXITCODE -ne 0) {{ {primary}; if ($LASTEXITCODE -ne 0) {{ {fallback} }} }}"
+        elif is_posix:
+            cmd = f"{manifest_cmd} || {primary} || {fallback}"
+        else:
+            cmd = f"{manifest_cmd} || {primary} || {fallback}"
         return ShellCommandRenderer.append_marker(cmd, marker, shell_name, include_exit_code=True)
 
     def _update_status_counts(self):
@@ -377,6 +628,16 @@ class WingetPanel(BasePanel):
         env = self._get_env(env_path)
         if not env:
             return
+        self._total_scan_count = 2
+        self._scanned_envs_count = 0
+        if not self.task_monitor.active:
+            self.task_monitor.start_task(
+                task_name=f"Refresh Env: {env.name}",
+                total_steps=2,
+                step_names=["Scan Installed", "Check Upgrades"],
+                escape_url=""
+            )
+            self.task_monitor.update_progress(1, 0, 0, 0.0, 0.0)
         self._log(f"Refreshing {env.name}...", "system")
         self.winget_mgr.invalidate_scan_cache()
         env.is_scanned = False
@@ -385,6 +646,109 @@ class WingetPanel(BasePanel):
             self._env_cards[key]._pkgs_loaded = False
         self.winget_mgr.scan_environment(env)
 
+    def _on_scan_step_changed(self, env, step_idx, step_name, total_steps):
+        if self.task_monitor.active:
+            self.task_monitor.update_progress(
+                current_step=step_idx,
+                downloaded=0,
+                total=0,
+                speed=0.0,
+                eta=0.0
+            )
+
+    def _execute_batch_update_pipeline(self, env_specs: dict, env_objects: dict, title: str):
+        from core.terminal.command_renderer import ShellCommandRenderer
+        from managers.winget_manager import WingetConcurrentDownloadWorker
+        import tempfile
+
+        total = sum(len(specs) for specs in env_specs.values())
+        self.console.log_divider(title)
+
+        if total <= 1:
+            for key, specs in env_specs.items():
+                env = env_objects[key]
+                cmds = []
+                for spec in specs:
+                    marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
+                    self._active_operations.append({"env_path": env.path, "marker": marker})
+                    cmds.append(self._build_update_terminal_command(env, spec, marker))
+                cmd_str = "\n".join(cmds)
+                ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
+            return
+
+        cache_base = os.path.join(tempfile.gettempdir(), "omnipack_winget_downloads", uuid.uuid4().hex[:8])
+        try:
+            os.makedirs(cache_base, exist_ok=True)
+        except OSError:
+            pass
+
+        tasks = []
+        for key, specs in env_specs.items():
+            env = env_objects[key]
+            for spec in specs:
+                tasks.append({
+                    "env": env,
+                    "package_spec": spec,
+                    "download_dir": cache_base,
+                })
+
+        if hasattr(self, "batch_update_btn") and self.batch_update_btn:
+            self.batch_update_btn.setEnabled(False)
+        if hasattr(self, "refresh_btn") and self.refresh_btn:
+            self.refresh_btn.setEnabled(False)
+
+        worker = WingetConcurrentDownloadWorker(tasks, self.winget_mgr, max_workers=3, parent=self)
+        self._active_download_worker = worker
+
+        self._log(f"Starting parallel download for {total} applications...", "system")
+        if self.task_monitor:
+            self.task_monitor.start_task(
+                task_name=f"Download {total} packages",
+                total_steps=total,
+                step_names=[f"Download ({total} pkgs)"],
+                escape_url=""
+            )
+            self.task_monitor.update_progress(1, 0, total, 0.0, 0.0)
+
+        def _on_progress(current, total_count):
+            if self.task_monitor and self.task_monitor.active:
+                self.task_monitor.update_progress(1, current, total_count, 0.0, 0.0)
+
+        def _on_download_finished(results: dict):
+            if hasattr(self, "batch_update_btn") and self.batch_update_btn:
+                self.batch_update_btn.setEnabled(True)
+            if hasattr(self, "refresh_btn") and self.refresh_btn:
+                self.refresh_btn.setEnabled(True)
+            self._active_download_worker = None
+
+            succeeded = sum(1 for r in results.values() if r.get("success"))
+            self._log(f"Concurrent download phase complete ({succeeded}/{total} succeeded). Streaming sequential installation into terminal...", "system")
+
+            all_cmds = []
+            for key, specs in env_specs.items():
+                env = env_objects[key]
+                for spec in specs:
+                    pkg_id = str(spec.get("package_id", "") or spec.get("target_id", "") or spec.get("name", "")).strip()
+                    res = results.get(pkg_id, {})
+                    manifest_path = res.get("manifest_path", "")
+                    marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
+                    self._active_operations.append({"env_path": env.path, "marker": marker})
+
+                    if res.get("success") and manifest_path and os.path.exists(manifest_path):
+                        cmd = self._build_manifest_update_terminal_command(env, spec, manifest_path, marker)
+                    else:
+                        cmd = self._build_update_terminal_command(env, spec, marker)
+                    all_cmds.append(cmd)
+
+            if all_cmds:
+                cmd_str = "\n".join(all_cmds)
+                ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
+
+        worker.log_msg.connect(self._log)
+        worker.progress_changed.connect(_on_progress)
+        worker.batch_finished.connect(_on_download_finished)
+        worker.start()
+
     def _update_all_in_env(self, env_path: str):
         env = self._get_env(env_path)
         if not env or not getattr(env, "is_scanned", False):
@@ -392,25 +756,27 @@ class WingetPanel(BasePanel):
         package_specs = [
             self._package_spec(pkg)
             for pkg in env.packages
-            if getattr(pkg, "has_update", False) and (getattr(pkg, "metadata", {}) or {}).get("can_update", True)
+            if getattr(pkg, "has_update", False) 
+            and (getattr(pkg, "metadata", {}) or {}).get("can_update", True)
+            and (getattr(pkg, "metadata", {}) or {}).get("package_id", "").lower() != "microsoft.appinstaller"
         ]
         if not package_specs:
             self._log(f"No updatable applications in {env.name}.", "system")
             return
-        self.console.log_divider(f"UPDATE ALL in {env.name}")
-        cmds = []
-        for spec in package_specs:
-            marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-            self._active_operations.append({"env_path": env.path, "marker": marker})
-            cmds.append(self._build_update_terminal_command(env, spec, marker))
-        cmd_str = "\n".join(cmds)
-        ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
+        self._execute_batch_update_pipeline({self._path_key(env.path): package_specs}, {self._path_key(env.path): env}, title=f"UPDATE ALL in {env.name}")
 
     def _start_pkg_update(self, package_target: str, _channel: str, env_path: str):
         env = self._get_env(env_path)
         pkg = self._find_package(env, package_target)
         if not env or not pkg:
             return
+        
+        # Check if the package is Microsoft.AppInstaller and intercept to trigger runtime update
+        pkg_id = (getattr(pkg, "metadata", {}) or {}).get("package_id", "").lower()
+        if pkg_id == "microsoft.appinstaller":
+            self._update_runtime_in_env(env_path)
+            return
+
         if not (getattr(pkg, "metadata", {}) or {}).get("can_update", True):
             self._config_package(package_target, env_path)
             return
@@ -446,16 +812,32 @@ class WingetPanel(BasePanel):
         )
         if reply == QMessageBox.Yes:
             self.console.log_divider("UPDATE WINGET RUNTIME")
-            marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-            self._active_operations.append({"env_path": env.path, "marker": marker})
-            
-            winget = self.winget_mgr._current_settings().get("winget_path", "") or "winget"
-            cmd_list = [
-                winget, "upgrade", "--id", "Microsoft.AppInstaller",
-                "--accept-package-agreements", "--accept-source-agreements", "--exact"
-            ]
-            cmd_str = self._build_terminal_command(cmd_list, marker)
-            ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
+            self._installer_worker = WingetInstallerWorker(
+                proxy_settings=getattr(self.config_mgr.config, "proxy_settings", {}) or {}
+            )
+            self._installer_worker.log_msg.connect(self._log)
+            self._installer_worker.log_batch.connect(self._log_batch)
+            self._installer_worker.installer_done.connect(self._on_installer_done)
+
+            self.task_monitor.start_task(
+                task_name=f"Upgrade WinGet {latest_ver}",
+                total_steps=4,
+                step_names=["Fetch Release", "Download Pkg", "Verify Signature", "System Install"],
+                escape_url="https://github.com/microsoft/winget-cli/releases/latest"
+            )
+
+            self._installer_worker.step_changed.connect(
+                lambda step_idx, step_name, total_steps: self.task_monitor.update_progress(
+                    step_idx, 0, 0, 0, 0
+                )
+            )
+            self._installer_worker.progress_changed.connect(
+                lambda step_idx, downloaded, total, speed, eta: self.task_monitor.update_progress(
+                    step_idx, downloaded, total, speed, eta
+                )
+            )
+
+            self._installer_worker.start()
 
     def _start_pkg_remove(self, package_target: str, env_path: str):
         env = self._get_env(env_path)
@@ -684,16 +1066,7 @@ class WingetPanel(BasePanel):
             return
 
         total = sum(len(specs) for specs in env_specs.values())
-        self.console.log_divider(f"BATCH UPDATE ({total} applications)")
-        for key, specs in env_specs.items():
-            env = env_objects[key]
-            cmds = []
-            for spec in specs:
-                marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-                self._active_operations.append({"env_path": env.path, "marker": marker})
-                cmds.append(self._build_update_terminal_command(env, spec, marker))
-            cmd_str = "\n".join(cmds)
-            ShellCommandRenderer.write_rendered_command(self.terminal, cmd_str)
+        self._execute_batch_update_pipeline(env_specs, env_objects, title=f"BATCH UPDATE ({total} applications)")
 
     def _batch_remove(self):
         env_specs = {}

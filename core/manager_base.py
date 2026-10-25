@@ -65,6 +65,8 @@ class Environment:
     tags: List[str] = field(default_factory=list)
     packages: List[Package] = None  # Will be initialized in __post_init__ or similar
     is_scanned: bool = False
+    is_broken: bool = False
+    broken_reason: str = ""
     # Dependency graph: norm_name -> Package (for quick lookup)
     dep_graph: Dict[str, Package] = field(default_factory=dict)
 

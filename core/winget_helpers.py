@@ -83,9 +83,9 @@ def build_winget_command(
     cmd = [winget or "winget"]
     cmd.extend(args)
     root_cmd = str(args[0]).strip().lower() if args else ""
-    if accept_package_agreements and root_cmd in {"install", "upgrade"}:
+    if accept_package_agreements and root_cmd in {"install", "upgrade", "download"}:
         cmd.append("--accept-package-agreements")
-    if accept_source_agreements and root_cmd in {"install", "upgrade", "list", "search"}:
+    if accept_source_agreements and root_cmd in {"install", "upgrade", "list", "search", "download"}:
         cmd.append("--accept-source-agreements")
     if exact:
         cmd.append("--exact")
@@ -103,12 +103,54 @@ def build_winget_command(
     apply_scope_option(cmd, scope_value)
     if args and args[0] in {"install", "upgrade", "uninstall"}:
         apply_install_mode_option(cmd, install_mode)
-    elif args and args[0] in {"list", "search", "source", "pin"}:
+    elif args and args[0] in {"list", "search", "source", "pin", "download"}:
         cmd.append("--disable-interactivity")
     if proxy_url:
         # Wrap proxy in quotes to ensure WinGet parses credentials (@, :) correctly
         cmd.extend(["--proxy", proxy_url])
     return cmd
+
+
+def find_winget_manifest_file(download_dir: str, pkg_id: str = "") -> Optional[str]:
+    """
+    Search recursively in download_dir for a valid WinGet manifest file (.yaml/.yml).
+    Prioritizes '<pkg_id>.installer.yaml', '*.installer.yaml', '<pkg_id>.yaml', and other YAMLs.
+    """
+    if not download_dir or not os.path.exists(download_dir):
+        return None
+
+    yaml_files = []
+    for root, _dirs, files in os.walk(download_dir):
+        for f in files:
+            f_lower = f.lower()
+            if f_lower.endswith(".yaml") or f_lower.endswith(".yml"):
+                yaml_files.append(os.path.join(root, f))
+
+    if not yaml_files:
+        return None
+
+    norm_pkg = (pkg_id or "").lower().strip()
+
+    # 1. Look for installer manifest specifically matching package ID
+    if norm_pkg:
+        for p in yaml_files:
+            bname = os.path.basename(p).lower()
+            if norm_pkg in bname and "installer" in bname:
+                return p
+
+    # 2. Look for any *.installer.yaml
+    for p in yaml_files:
+        if "installer" in os.path.basename(p).lower():
+            return p
+
+    # 3. Look for manifest containing package ID
+    if norm_pkg:
+        for p in yaml_files:
+            if norm_pkg in os.path.basename(p).lower():
+                return p
+
+    # 4. Fallback to the first yaml found
+    return yaml_files[0]
 
 
 _SUMMARY_LINE_RE = re.compile(r"^\d+\s+(upgrade|update|package|app|have version numbers)", re.IGNORECASE)
@@ -443,26 +485,35 @@ def build_search_blurb(row: dict) -> str:
 
 
 _UNINSTALL_CACHE = None
+_ARP_REGISTRY_CACHE = None
 
-def _get_uninstall_map():
-    global _UNINSTALL_CACHE
-    if _UNINSTALL_CACHE is not None:
-        return _UNINSTALL_CACHE
-    
+
+def get_arp_registry_entries(force_refresh: bool = False) -> list[dict]:
+    """
+    Scan Windows registry (HKLM and HKCU, 64-bit and 32-bit views) for installed
+    programs (Add/Remove Programs), extracting complete uninstallation information.
+    """
+    global _ARP_REGISTRY_CACHE
+    if _ARP_REGISTRY_CACHE is not None and not force_refresh:
+        return _ARP_REGISTRY_CACHE
+
+    if os.name != "nt":
+        return []
+
     try:
         import winreg
     except ImportError:
-        return {}
-        
-    res = {}
+        return []
+
+    entries = []
     roots = [
-        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_32KEY, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (winreg.HKEY_CURRENT_USER, winreg.KEY_READ, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (winreg.HKEY_CURRENT_USER, winreg.KEY_READ | winreg.KEY_WOW64_32KEY, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, winreg.KEY_READ, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "HKCU", "user"),
+        (winreg.HKEY_CURRENT_USER, winreg.KEY_READ | winreg.KEY_WOW64_32KEY, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", "HKCU", "user"),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "HKLM", "machine"),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_READ | winreg.KEY_WOW64_32KEY, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", "HKLM", "machine"),
     ]
 
-    for root, flags, path in roots:
+    for root, flags, path, hive_name, scope in roots:
         try:
             key = winreg.OpenKey(root, path, access=flags)
         except OSError:
@@ -472,40 +523,227 @@ def _get_uninstall_map():
             try:
                 subkey_name = winreg.EnumKey(key, idx)
                 with winreg.OpenKey(key, subkey_name, access=flags) as sub:
-                    try:
-                        disp = str(winreg.QueryValueEx(sub, "DisplayName")[0] or "").strip()
-                    except OSError:
-                        idx += 1
-                        continue
-                    
-                    loc = ""
-                    for val_name in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                    def _query_str(val_name):
                         try:
-                            val = str(winreg.QueryValueEx(sub, val_name)[0] or "").strip()
-                            if val:
-                                val = val.strip('"')
-                                if os.path.isfile(val):
-                                    val = os.path.dirname(val)
-                                if os.path.isdir(val) or val:
-                                    loc = val
-                                    break
+                            val = winreg.QueryValueEx(sub, val_name)[0]
+                            return str(val or "").strip()
                         except OSError:
-                            continue
-                    
-                    if disp:
-                        res[disp.lower()] = loc
-                    res[subkey_name.lower()] = loc
+                            return ""
+
+                    disp = _query_str("DisplayName")
+                    uninst = _query_str("UninstallString")
+                    quiet_uninst = _query_str("QuietUninstallString")
+                    disp_icon = _query_str("DisplayIcon").strip('"\'')
+                    disp_ver = _query_str("DisplayVersion")
+                    publisher = _query_str("Publisher")
+                    install_loc = _query_str("InstallLocation").strip('"\'')
+
+                    # Also derive location folder from display icon or uninstall string if install_loc is missing
+                    loc_folder = install_loc
+                    if not loc_folder:
+                        for candidate_val in (disp_icon, uninst):
+                            if candidate_val:
+                                clean_val = candidate_val.strip('"\'')
+                                if " " in clean_val:
+                                    parsed = parse_uninstall_string(candidate_val)
+                                    if parsed:
+                                        clean_val = parsed[0]
+                                if os.path.isfile(clean_val):
+                                    loc_folder = os.path.dirname(clean_val)
+                                    break
+                                elif os.path.isdir(clean_val):
+                                    loc_folder = clean_val
+                                    break
+
+                    is_msi = False
+                    try:
+                        is_msi = bool(winreg.QueryValueEx(sub, "WindowsInstaller")[0])
+                    except OSError:
+                        pass
+
+                    if uninst or quiet_uninst or disp or subkey_name:
+                        entries.append({
+                            "subkey": subkey_name,
+                            "display_name": disp,
+                            "uninstall_string": uninst,
+                            "quiet_uninstall_string": quiet_uninst,
+                            "install_location": loc_folder or install_loc,
+                            "display_icon": disp_icon,
+                            "display_version": disp_ver,
+                            "publisher": publisher,
+                            "hive": hive_name,
+                            "scope": scope,
+                            "is_msi": is_msi,
+                        })
                 idx += 1
             except OSError:
                 break
         winreg.CloseKey(key)
-    
+
+    _ARP_REGISTRY_CACHE = entries
+    return entries
+
+
+def find_uninstall_entry(package_name: str, package_id: str = "", target_scope: str = "") -> Optional[dict]:
+    """
+    Find matching ARP registry entry by package_name or package_id.
+    Prioritizes target_scope ('user' or 'machine') if provided.
+    """
+    entries = get_arp_registry_entries()
+    if not entries:
+        return None
+
+    clean_id = str(package_id or "").strip().lower()
+    if clean_id.startswith("arp\\"):
+        clean_id = clean_id[4:]
+    elif clean_id.startswith("msix\\"):
+        return None
+
+    name_lower = str(package_name or "").strip().lower()
+    t_scope = str(target_scope or "").strip().lower()
+
+    # Step 1: Exact matches
+    scopes = [t_scope] if t_scope else [None]
+    for s_filter in scopes:
+        for e in entries:
+            if s_filter and e["scope"] != s_filter:
+                continue
+            sub = e["subkey"].lower()
+            disp = e["display_name"].lower()
+            if clean_id and (sub == clean_id or disp == clean_id):
+                return e
+            if name_lower and (disp == name_lower or sub == name_lower):
+                return e
+
+    # Step 2: Substring matches
+    for s_filter in scopes:
+        for e in entries:
+            if s_filter and e["scope"] != s_filter:
+                continue
+            sub = e["subkey"].lower()
+            disp = e["display_name"].lower()
+            if name_lower and (name_lower in disp or (len(disp) >= 4 and disp in name_lower)):
+                return e
+            if clean_id and (clean_id in sub or (len(sub) >= 4 and sub in clean_id)):
+                return e
+
+    return None
+
+
+def parse_uninstall_string(uninst_str: str) -> list[str]:
+    """
+    Safely parse a Windows registry UninstallString or QuietUninstallString into [exe, *args].
+    Accurately handles quoted executable paths with spaces, unquoted paths, and arguments.
+    """
+    import shlex
+    if not uninst_str:
+        return []
+    s = uninst_str.strip()
+    if s.startswith('"'):
+        end_quote = s.find('"', 1)
+        if end_quote != -1:
+            exe = s[1:end_quote].strip()
+            args = s[end_quote + 1:].strip()
+            if args:
+                try:
+                    return [exe] + shlex.split(args, posix=False)
+                except Exception:
+                    return [exe, args]
+            return [exe]
+
+    # Handle unquoted paths ending with .exe
+    m = re.match(r'^(.*?\.exe)\b(.*)$', s, re.IGNORECASE)
+    if m:
+        exe = m.group(1).strip()
+        args = m.group(2).strip()
+        if args:
+            try:
+                return [exe] + shlex.split(args, posix=False)
+            except Exception:
+                return [exe, args]
+        return [exe]
+
+    try:
+        return shlex.split(s, posix=False)
+    except Exception:
+        return [s]
+
+
+def build_native_uninstall_command(entry: dict, install_mode: str = "default") -> list[str]:
+    """
+    Build a command list to invoke the vendor uninstaller executable natively.
+    Uses 'start "" /wait' wrapper so that terminal wait handles synchronous execution.
+    """
+    quiet_str = str(entry.get("quiet_uninstall_string") or "").strip()
+    raw_str = str(entry.get("uninstall_string") or "").strip()
+    is_silent = (install_mode == "silent")
+
+    # 1. MSI uninstallation check
+    is_msi = entry.get("is_msi", False)
+    check_str = quiet_str or raw_str
+    if is_msi or "msiexec" in check_str.lower():
+        guid_match = re.search(
+            r'\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}',
+            check_str + "|" + entry.get("subkey", ""),
+        )
+        guid = guid_match.group(0) if guid_match else ""
+        if guid:
+            cmd = ["start", '""', "/wait", "MsiExec.exe", "/X", guid]
+            if is_silent:
+                cmd.extend(["/qb", "/norestart"])
+            return cmd
+
+    # 2. Standard EXE uninstaller
+    chosen_str = quiet_str if (is_silent and quiet_str) else (raw_str or quiet_str)
+    if not chosen_str:
+        return []
+
+    parts = parse_uninstall_string(chosen_str)
+    if not parts:
+        return []
+
+    exe = parts[0]
+    args = parts[1:]
+
+    # Append silent switch if user requested silent mode and none present
+    if is_silent and not quiet_str:
+        has_silent_switch = any(
+            a.lower() in {"/s", "/silent", "/verysilent", "/quiet", "/qn", "-s", "--silent", "-silent"}
+            for a in args
+        )
+        if not has_silent_switch:
+            exe_lower = os.path.basename(exe).lower()
+            if "unins" in exe_lower:
+                args.append("/SILENT")
+            elif "uninstall" in exe_lower or "setup" in exe_lower:
+                args.append("/S")
+
+    return ["start", '""', "/wait", exe] + args
+
+
+def _get_uninstall_map():
+    global _UNINSTALL_CACHE
+    if _UNINSTALL_CACHE is not None:
+        return _UNINSTALL_CACHE
+
+    entries = get_arp_registry_entries()
+    res = {}
+    for entry in entries:
+        disp = entry.get("display_name", "")
+        subkey = entry.get("subkey", "")
+        loc = entry.get("install_location", "")
+        if disp:
+            res[disp.lower()] = loc
+        if subkey:
+            res[subkey.lower()] = loc
+
     _UNINSTALL_CACHE = res
     return res
 
+
 def find_uninstall_location(package_name: str, package_id: str = "") -> str:
     id_lower = str(package_id or "").strip().lower()
-    
+
     # Check for UWP packages first to retrieve their dynamic WindowsApps staged/registered path
     is_uwp = id_lower.startswith("msix\\") or id_lower == "microsoft.appinstaller"
     if is_uwp:
@@ -515,17 +753,17 @@ def find_uninstall_location(package_name: str, package_id: str = "") -> str:
 
     un_map = _get_uninstall_map()
     name_lower = str(package_name or "").strip().lower()
-    
+
     if name_lower in un_map:
         return un_map[name_lower]
     if id_lower in un_map:
         return un_map[id_lower]
-    
+
     # Fallback for partial matches
     for k, v in un_map.items():
         if name_lower and (name_lower in k or k in name_lower):
             return v
-            
+
     return ""
 
 
@@ -751,7 +989,7 @@ def get_provisioned_uwp_packages(include_all: bool = False) -> dict:
         winget_id = f"MSIX\\{base_lower}"
         res[winget_id.lower()] = {
             "name": friendly_name,
-            "source": "msstore"
+            "source": ""
         }
         
     try:
@@ -801,7 +1039,7 @@ def get_provisioned_uwp_packages(include_all: bool = False) -> dict:
             winget_id = f"MSIX\\{base}"
             res[winget_id.lower()] = {
                 "name": disp_name or UWP_FRIENDLY_NAMES.get(base, base),
-                "source": "msstore"
+                "source": ""
             }
             
     return res

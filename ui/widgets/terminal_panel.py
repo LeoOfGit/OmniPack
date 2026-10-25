@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton, QTextEdit, QApplication,
 )
 from PySide6.QtGui import QColor, QTextCursor, QTextCharFormat, QFont
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Property, Qt, QTimer, Signal
 
 from core.terminal.backend import create_pty_backend
 from core.terminal.output_thread import PtyOutputThread
@@ -70,6 +70,16 @@ _TAG_STYLES = {
 class _TerminalTextEdit(QTextEdit):
     """QTextEdit subclass that routes **all** keyboard input to the PTY
     instead of editing the document."""
+
+    # Dummy properties to prevent QSS property warnings
+    system_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    user_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    error_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    info_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    success_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    warning_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    trace_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
+    debug_color = Property(str, fget=lambda s: "", fset=lambda s, v: None)
 
     key_pressed = Signal(str)
 
@@ -221,7 +231,7 @@ class RealTerminalPanel(QFrame):
 
         # Terminal canvas
         self.text_edit = _TerminalTextEdit()
-        self.text_edit.setObjectName("ConsoleText")
+        self.text_edit.setObjectName("TerminalText")
         self.text_edit.key_pressed.connect(self._on_key_pressed)
         layout.addWidget(self.text_edit)
 

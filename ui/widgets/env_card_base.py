@@ -18,6 +18,7 @@ class BaseEnvCard(QFrame):
     refresh_requested = Signal(str)       # env_path
     update_all_requested = Signal(str)    # env_path
     runtime_update_requested = Signal(str) # env_path
+    runtime_update_with_rebuild_requested = Signal(str) # env_path
     select_all_requested = Signal(str, bool) # env_path, is_selected
     update_package_requested = Signal(str, str, str) # pkg_name, channel, env_path
     remove_package_requested = Signal(str, str) # pkg_name, env_path

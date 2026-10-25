@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QGroupBox, QLineEdit, QButtonGroup, QAbstractItemView, QCheckBox, QPlainTextEdit, QComboBox,
     QTextEdit, QSizePolicy, QScrollArea, QFrame
 )
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import Qt, Signal, QTimer, QThread
 
 from core.config import ConfigManager
 from core.network_proxy import normalize_proxy_settings
@@ -42,6 +42,32 @@ def _get_npm_global_path_cached():
         except Exception:
             _NPM_GLOBAL_PATH_CACHE = "System Global"
     return _NPM_GLOBAL_PATH_CACHE
+
+
+class SystemUrlDetectThread(QThread):
+    detected = Signal(str, str, str)  # pip_url, npm_url, winget_url
+
+    def run(self):
+        try:
+            from core.source_profiles import detect_system_pip_index_url, detect_system_npm_registry_url, detect_system_winget_source_url
+            pip_url = detect_system_pip_index_url()
+        except Exception:
+            pip_url = ""
+
+        try:
+            from core.source_profiles import detect_system_npm_registry_url
+            npm_url = detect_system_npm_registry_url()
+        except Exception:
+            npm_url = ""
+
+        try:
+            from core.source_profiles import detect_system_winget_source_url
+            winget_url = detect_system_winget_source_url() if os.name == "nt" else ""
+        except Exception:
+            winget_url = ""
+
+        self.detected.emit(pip_url, npm_url, winget_url)
+
 
 class SettingsDialog(QDialog):
     """Unified settings dialog for environments and source mirrors."""
@@ -517,6 +543,9 @@ class SettingsDialog(QDialog):
         uv_update_btn = QPushButton("Check && Update")
         uv_update_btn.clicked.connect(self._update_uv_engine)
         uv_btn_row.addWidget(uv_update_btn)
+        uv_install_btn = QPushButton("Install uv")
+        uv_install_btn.clicked.connect(self._install_uv_manually)
+        uv_btn_row.addWidget(uv_install_btn)
         uv_btn_row.addStretch()
         engine_layout.addLayout(uv_btn_row)
 
@@ -525,6 +554,40 @@ class SettingsDialog(QDialog):
         self.uv_version_label.setStyleSheet("color: gray; font-size: 11px; font-style: italic;")
         engine_layout.addWidget(self.uv_version_label)
         layout.addWidget(engine_group)
+
+        pnpm_group = QGroupBox("Node Backend (pnpm)")
+        pnpm_layout = QVBoxLayout(pnpm_group)
+
+        self.use_pnpm_check = QCheckBox("Use pnpm as package manager (faster, parallel downloads)")
+        self.use_pnpm_check.toggled.connect(self._mark_changed)
+        pnpm_layout.addWidget(self.use_pnpm_check)
+
+        self.pnpm_path_label = QLabel("Detecting...")
+        self.pnpm_path_label.setWordWrap(True)
+        self.pnpm_path_label.setStyleSheet("color: gray; font-size: 11px;")
+        pnpm_layout.addWidget(self.pnpm_path_label)
+
+        pnpm_btn_row = QHBoxLayout()
+        pnpm_path_btn = QPushButton("Path")
+        pnpm_path_btn.clicked.connect(self._browse_pnpm_path)
+        pnpm_btn_row.addWidget(pnpm_path_btn)
+        pnpm_auto_btn = QPushButton("Auto")
+        pnpm_auto_btn.clicked.connect(self._reset_pnpm_path)
+        pnpm_btn_row.addWidget(pnpm_auto_btn)
+        pnpm_update_btn = QPushButton("Check && Update")
+        pnpm_update_btn.clicked.connect(self._update_pnpm_engine)
+        pnpm_btn_row.addWidget(pnpm_update_btn)
+        pnpm_install_btn = QPushButton("Install pnpm")
+        pnpm_install_btn.clicked.connect(self._install_pnpm_manually)
+        pnpm_btn_row.addWidget(pnpm_install_btn)
+        pnpm_btn_row.addStretch()
+        pnpm_layout.addLayout(pnpm_btn_row)
+
+        self.pnpm_version_label = QLabel("Testing pnpm...")
+        self.pnpm_version_label.setWordWrap(True)
+        self.pnpm_version_label.setStyleSheet("color: gray; font-size: 11px; font-style: italic;")
+        pnpm_layout.addWidget(self.pnpm_version_label)
+        layout.addWidget(pnpm_group)
 
         if os.name == "nt":
             winget_group = QGroupBox("WinGet Backend")
@@ -639,6 +702,16 @@ class SettingsDialog(QDialog):
             self.settings_changed.emit()
             self._changed = False
         self.accept()
+
+    def done(self, r):
+        if hasattr(self, "_detect_thread") and self._detect_thread and self._detect_thread.isRunning():
+            try:
+                self._detect_thread.detected.disconnect()
+            except Exception:
+                pass
+            self._detect_thread.quit()
+            self._detect_thread.wait()
+        super().done(r)
 
     # ---------- Specialized Helpers ----------
 
@@ -870,17 +943,24 @@ class SettingsDialog(QDialog):
         self._refresh_uv_path_label()
         self._check_uv_version()
 
+        self._pnpm_custom_path = str(npm_settings.get("pnpm_path", "")).strip()
+        self.use_pnpm_check.setChecked(bool(npm_settings.get("use_pnpm", False)))
+        self._refresh_pnpm_path_label()
+        self._check_pnpm_version()
+
         self._pip_custom_url = str(pip_settings.get("index_url", "")).strip()
         self._npm_custom_url = str(npm_settings.get("registry_url", "")).strip()
-        self._pip_system_url = detect_system_pip_index_url()
-        self._npm_system_url = detect_system_npm_registry_url()
+        
+        # Initialize system URLs as "(detecting...)" placeholders to avoid blocking UI dialog startup
+        self._pip_system_url = "(detecting...)"
+        self._npm_system_url = "(detecting...)"
+        self._winget_system_url = ""
 
         self._set_mode_value(self.pip_source_mode_buttons, str(pip_settings.get("source_mode", "system")))
         self._set_mode_value(self.npm_source_mode_buttons, str(npm_settings.get("source_mode", "system")))
         self._apply_source_ui()
 
         if os.name == "nt":
-            self._winget_system_url = detect_system_winget_source_url()
             winget_settings = getattr(self.config_mgr.config, "winget_settings", {}) or {}
             saved_winget_url = str(winget_settings.get("source_url", "")).strip()
             
@@ -889,12 +969,28 @@ class SettingsDialog(QDialog):
                 self.winget_source_url.setText(saved_winget_url)
             else:
                 self.winget_source_url.setText("")
-                
-            if self._winget_system_url:
-                self.winget_source_url.setPlaceholderText(f"系统当前: {self._winget_system_url}")
-            else:
-                self.winget_source_url.setPlaceholderText("系统当前: (未检测到自定义源地址)")
+            self.winget_source_url.setPlaceholderText("Current Source: (detecting...)")
             self.winget_source_url.blockSignals(False)
+
+        # Launch background thread to query external registry settings asynchronously
+        self._detect_thread = SystemUrlDetectThread(self)
+        self._detect_thread.detected.connect(self._on_system_urls_detected)
+        self._detect_thread.start()
+
+    def _on_system_urls_detected(self, pip_url: str, npm_url: str, winget_url: str):
+        self._pip_system_url = pip_url
+        self._npm_system_url = npm_url
+        self._winget_system_url = winget_url
+
+        if os.name == "nt" and hasattr(self, "winget_source_url"):
+            self.winget_source_url.blockSignals(True)
+            if self._winget_system_url:
+                self.winget_source_url.setPlaceholderText(f"Current Source: {self._winget_system_url}")
+            else:
+                self.winget_source_url.setPlaceholderText("Current Source: (Not detected)")
+            self.winget_source_url.blockSignals(False)
+
+        self._apply_source_ui()
 
     def _load_proxy_settings(self):
         settings = normalize_proxy_settings(getattr(self.config_mgr.config, "proxy_settings", {}) or {})
@@ -980,6 +1076,8 @@ class SettingsDialog(QDialog):
         new_npm = dict(npm_settings)
         new_npm["source_mode"] = npm_mode
         new_npm["registry_url"] = self._npm_custom_url
+        new_npm["use_pnpm"] = self.use_pnpm_check.isChecked()
+        new_npm["pnpm_path"] = self._pnpm_custom_path
 
         changed_local = False
         if new_pip != pip_settings or new_npm != npm_settings:
@@ -1103,7 +1201,10 @@ class SettingsDialog(QDialog):
         from core.winget_helpers import find_winget_executable
         resolved = find_winget_executable() or "not found"
         if self._winget_custom_path:
-            self.winget_path_label.setText(f"Custom: {self._winget_custom_path}")
+            if os.path.exists(self._winget_custom_path):
+                self.winget_path_label.setText(f"Custom: {self._winget_custom_path}")
+            else:
+                self.winget_path_label.setText(f"Custom (Invalid): {self._winget_custom_path}\n(Fallback to: {resolved})")
         else:
             self.winget_path_label.setText(f"Auto-detected: {resolved}")
 
@@ -1163,26 +1264,26 @@ class SettingsDialog(QDialog):
             return
         elif task_name == "source-update-url":
             if error:
-                self.winget_diag_label.setText(f"WinGet 源更新失败：{error}\n(请确认是否拥有管理员权限)")
+                self.winget_diag_label.setText(f"WinGet Source Update Failed: {error}\n(Please confirm if you have administrator privileges)")
                 self._log_to_parent(f"WinGet source update failed: {error}", "error")
             else:
-                self.winget_diag_label.setText("系统全局 Windows WinGet 镜像源已成功更新！")
+                self.winget_diag_label.setText("WinGet Source Updated Successfully.")
                 self._log_to_parent("WinGet source updated successfully.", "success")
             return
         elif task_name == "enable-proxy":
             if error:
-                self.winget_diag_label.setText(f"启用 WinGet 命令行代理功能失败：{error}\n(可能需要管理员权限)")
+                self.winget_diag_label.setText(f"Enable WinGet ProxyCommandLineOptions Failed: {error}\n(Possibly requires administrator privileges)")
                 self._log_to_parent(f"Failed to enable WinGet ProxyCommandLineOptions: {error}", "error")
             else:
-                self.winget_diag_label.setText("WinGet 命令行代理选项（ProxyCommandLineOptions）已成功启用！")
+                self.winget_diag_label.setText("WinGet ProxyCommandLineOptions Enabled Successfully.")
                 self._log_to_parent("WinGet ProxyCommandLineOptions enabled successfully.", "success")
             return
         elif task_name == "disable-proxy":
             if error:
-                self.winget_diag_label.setText(f"禁用 WinGet 命令行代理功能失败：{error}\n(可能需要管理员权限)")
+                self.winget_diag_label.setText(f"Disable WinGet ProxyCommandLineOptions Failed: {error}\n(Possibly requires administrator privileges)")
                 self._log_to_parent(f"Failed to disable WinGet ProxyCommandLineOptions: {error}", "error")
             else:
-                self.winget_diag_label.setText("WinGet 命令行代理选项（ProxyCommandLineOptions）已成功禁用！")
+                self.winget_diag_label.setText("WinGet ProxyCommandLineOptions Disabled Successfully.")
                 self._log_to_parent("WinGet ProxyCommandLineOptions disabled successfully.", "success")
             return
 
@@ -1813,9 +1914,9 @@ class SettingsDialog(QDialog):
                 sha256_url = ""
                 for asset in data.get("assets", []):
                     name = str(asset.get("name", ""))
-                    if name == asset_suffix:
+                    if name in (asset_suffix, f"uv-{asset_suffix}"):
                         download_url = str(asset.get("browser_download_url", ""))
-                    elif name == asset_suffix + ".sha256":
+                    elif name in (asset_suffix + ".sha256", f"uv-{asset_suffix}.sha256"):
                         sha256_url = str(asset.get("browser_download_url", ""))
                 if not download_url:
                     self.result_ready.emit(False, "Not Found", f"No matching asset found for: {asset_suffix}")
@@ -1960,3 +2061,265 @@ class SettingsDialog(QDialog):
             self.settings_changed.emit()
             self._changed = False
         super().closeEvent(event)
+
+    def _refresh_pnpm_path_label(self):
+        from core.utils import get_pnpm_path
+        resolved = get_pnpm_path(self.config_mgr)
+        if hasattr(self, "_pnpm_custom_path") and self._pnpm_custom_path:
+            self.pnpm_path_label.setText(f"Custom: {self._pnpm_custom_path}")
+        else:
+            self.pnpm_path_label.setText(f"Auto-detected: {resolved}")
+
+    def _browse_pnpm_path(self):
+        filter_str = "Executable (*.cmd *.exe);;All Files (*)" if os.name == "nt" else "Executable (*);;All Files(*)"
+        path, _ = QFileDialog.getOpenFileName(self, "Select pnpm Executable", "", filter_str)
+        if path:
+            self._pnpm_custom_path = path
+            self._refresh_pnpm_path_label()
+            self._check_pnpm_version()
+            self._changed = True
+
+    def _reset_pnpm_path(self):
+        self._pnpm_custom_path = ""
+        self._refresh_pnpm_path_label()
+        self._check_pnpm_version()
+        self._changed = True
+
+    def _check_pnpm_version(self):
+        if hasattr(self, '_pnpm_version_timer'):
+            self._pnpm_version_timer.stop()
+        else:
+            from PySide6.QtCore import QTimer
+            self._pnpm_version_timer = QTimer(self)
+            self._pnpm_version_timer.setSingleShot(True)
+            self._pnpm_version_timer.timeout.connect(self._run_pnpm_version_check)
+        self._pnpm_version_timer.start(500)
+
+    def _run_pnpm_version_check(self):
+        from core.utils import get_pnpm_path
+        from core.network_proxy import normalize_proxy_settings, urlopen as proxy_urlopen
+
+        old_pnpm_path = str(self.config_mgr.config.npm_settings.get("pnpm_path", ""))
+        self.config_mgr.config.npm_settings["pnpm_path"] = getattr(self, "_pnpm_custom_path", "")
+        pnpm_path = get_pnpm_path(self.config_mgr)
+        self.config_mgr.config.npm_settings["pnpm_path"] = old_pnpm_path
+        proxy_settings = normalize_proxy_settings(getattr(self.config_mgr.config, "proxy_settings", {}) or {})
+
+        from PySide6.QtCore import QThread, Signal
+        import subprocess, json
+
+        class PnpmVersionCheckWorker(QThread):
+            version_ready = Signal(str, str)
+
+            def __init__(self, executable, proxy_settings):
+                super().__init__()
+                self.executable = executable
+                self.proxy_settings = proxy_settings
+
+            def run(self):
+                local_ver = "Unknown"
+                remote_ver = "Unknown"
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                try:
+                    res = subprocess.run([self.executable, "--version"], capture_output=True, text=True, creationflags=flags)
+                    if res.returncode == 0:
+                        local_ver = res.stdout.strip()
+                except Exception:
+                    pass
+
+                if local_ver != "Unknown":
+                    try:
+                        with proxy_urlopen("https://registry.npmjs.org/pnpm/latest", timeout=4, proxy_settings=self.proxy_settings) as resp:
+                            data = json.loads(resp.read().decode())
+                            remote_ver = data.get("version", "Unknown")
+                    except Exception:
+                        remote_ver = "Network error"
+
+                self.version_ready.emit(local_ver, remote_ver)
+
+        self.pnpm_version_label.setText(f"Targeting: {pnpm_path} (checking version...)")
+        self.pnpm_version_label.setStyleSheet("color: gray; font-style: italic;")
+
+        self._pnpm_version_worker = PnpmVersionCheckWorker(pnpm_path, proxy_settings)
+
+        def on_pnpm_version_ready(local_ver, remote_ver):
+            if local_ver == "Unknown":
+                self.pnpm_version_label.setText(f"<b>Targeting:</b> {pnpm_path}<br/>(Not found or not installed)")
+                self.pnpm_version_label.setStyleSheet("color: #E91E63; font-weight: bold;")
+                return
+
+            msg = f"<b>Targeting:</b> {pnpm_path}<br/><b>Local:</b> {local_ver}"
+            if remote_ver not in ("Unknown", "Network error"):
+                if local_ver != remote_ver:
+                    msg += f"<br/><span style='color: #FF9800;'><b>Update Available:</b> {remote_ver}</span>"
+                    self.pnpm_version_label.setStyleSheet("color: #FF9800;")
+                else:
+                    msg += " <span style='color: #4CAF50;'>(Up to date)</span>"
+                    self.pnpm_version_label.setStyleSheet("color: #4CAF50;")
+            else:
+                msg += f"<br/><i>(Remote check failed: {remote_ver})</i>"
+                self.pnpm_version_label.setStyleSheet("color: gray;")
+
+            self.pnpm_version_label.setText(msg)
+
+        self._pnpm_version_worker.version_ready.connect(on_pnpm_version_ready)
+        self._pnpm_version_worker.start()
+
+    def _update_pnpm_engine(self):
+        from core.utils import get_pnpm_path
+        from core.network_proxy import merge_env_for_command, normalize_proxy_settings
+        import subprocess
+        from PySide6.QtCore import QThread, Signal
+
+        pnpm_path = get_pnpm_path(self.config_mgr)
+        proxy_settings = normalize_proxy_settings(getattr(self.config_mgr.config, "proxy_settings", {}) or {})
+
+        btn = self.sender()
+        if isinstance(btn, QPushButton):
+            btn.setEnabled(False)
+            btn.setText("Updating pnpm...")
+
+        class PnpmUpdateWorker(QThread):
+            result_ready = Signal(bool, str, str)
+
+            def __init__(self, pnpm_path, proxy_settings):
+                super().__init__()
+                self.pnpm_path = pnpm_path
+                self.proxy_settings = proxy_settings
+
+            def run(self):
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                # 1. Primary: Use official 'pnpm self-update'
+                cmd = [self.pnpm_path, "self-update"]
+                try:
+                    res = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        creationflags=flags,
+                        env=merge_env_for_command(cmd, proxy_settings=self.proxy_settings),
+                    )
+                    if res.returncode == 0:
+                        out = res.stdout.strip() or res.stderr.strip()
+                        self.result_ready.emit(True, "Success", f"pnpm updated successfully:\n{out}")
+                        return
+
+                    # 2. Fallback: try global update via npm if npm is installed
+                    import shutil
+                    npm_path = shutil.which("npm.cmd") or shutil.which("npm")
+                    if npm_path:
+                        npm_cmd = [npm_path, "install", "-g", "pnpm@latest"]
+                        npm_res = subprocess.run(
+                            npm_cmd,
+                            capture_output=True,
+                            text=True,
+                            creationflags=flags,
+                            env=merge_env_for_command(npm_cmd, proxy_settings=self.proxy_settings),
+                        )
+                        if npm_res.returncode == 0:
+                            self.result_ready.emit(True, "Success", f"pnpm updated via npm:\n{npm_res.stdout.strip()}")
+                            return
+
+                    # 3. Fallback for older pnpm releases: pnpm add -g pnpm@latest
+                    legacy_cmd = [self.pnpm_path, "add", "-g", "pnpm@latest"]
+                    legacy_res = subprocess.run(
+                        legacy_cmd,
+                        capture_output=True,
+                        text=True,
+                        creationflags=flags,
+                        env=merge_env_for_command(legacy_cmd, proxy_settings=self.proxy_settings),
+                    )
+                    if legacy_res.returncode == 0:
+                        self.result_ready.emit(True, "Success", f"pnpm updated successfully:\n{legacy_res.stdout.strip()}")
+                        return
+
+                    err_msg = res.stderr.strip() or res.stdout.strip() or f"Code {res.returncode}"
+                    self.result_ready.emit(False, "Update Failed", err_msg)
+                except Exception as e:
+                    self.result_ready.emit(False, "Error", str(e))
+
+        self._pnpm_update_worker = PnpmUpdateWorker(pnpm_path, proxy_settings)
+
+        def _on_done(ok, title, msg):
+            if isinstance(btn, QPushButton):
+                btn.setEnabled(True)
+                btn.setText("Check && Update")
+            if ok:
+                QMessageBox.information(self, title, msg)
+            else:
+                QMessageBox.warning(self, title, msg)
+            self._check_pnpm_version()
+
+        self._pnpm_update_worker.result_ready.connect(_on_done)
+        self._pnpm_update_worker.start()
+
+    def _install_pnpm_manually(self):
+        from core.backend_installer import install_pnpm_backend
+        from PySide6.QtCore import QThread, Signal
+
+        btn = self.sender()
+        if isinstance(btn, QPushButton):
+            btn.setEnabled(False)
+            btn.setText("Installing pnpm...")
+
+        proxy_settings = getattr(self.config_mgr.config, "proxy_settings", {}) or {}
+
+        class PnpmInstallWorker(QThread):
+            done = Signal(bool, str)
+
+            def run(self):
+                ok, path = install_pnpm_backend(config_mgr=None, proxy_settings=proxy_settings)
+                self.done.emit(ok, path)
+
+        self._manual_pnpm_worker = PnpmInstallWorker(self)
+
+        def _on_install_done(ok, path):
+            if isinstance(btn, QPushButton):
+                btn.setEnabled(True)
+                btn.setText("Install pnpm")
+            if ok:
+                self._pnpm_custom_path = path
+                self.use_pnpm_check.setChecked(True)
+                self._refresh_pnpm_path_label()
+                self._check_pnpm_version()
+                QMessageBox.information(self, "pnpm Installed", f"pnpm successfully installed to:\n{path}")
+            else:
+                QMessageBox.warning(self, "Installation Failed", path)
+
+        self._manual_pnpm_worker.done.connect(_on_install_done)
+        self._manual_pnpm_worker.start()
+
+    def _install_uv_manually(self):
+        from core.backend_installer import install_uv_backend
+        from PySide6.QtCore import QThread, Signal
+
+        btn = self.sender()
+        if isinstance(btn, QPushButton):
+            btn.setEnabled(False)
+            btn.setText("Installing uv...")
+
+        proxy_settings = getattr(self.config_mgr.config, "proxy_settings", {}) or {}
+
+        class UvInstallWorker(QThread):
+            done = Signal(bool, str)
+
+            def run(self):
+                ok, path = install_uv_backend(config_mgr=None, proxy_settings=proxy_settings)
+                self.done.emit(ok, path)
+
+        self._manual_uv_worker = UvInstallWorker(self)
+
+        def _on_install_done(ok, path):
+            if isinstance(btn, QPushButton):
+                btn.setEnabled(True)
+                btn.setText("Install uv")
+            if ok:
+                self._uv_custom_path = path
+                self._refresh_uv_path_label()
+                self._check_uv_version()
+                QMessageBox.information(self, "uv Installed", f"uv successfully installed to:\n{path}")
+            else:
+                QMessageBox.warning(self, "Installation Failed", path)
+
+        self._manual_uv_worker.done.connect(_on_install_done)
+        self._manual_uv_worker.start()

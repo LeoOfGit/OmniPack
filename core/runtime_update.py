@@ -360,8 +360,8 @@ def _get_latest_from_winget(runtime_kind: str, cycle: str, proxy_settings=None, 
     return "", "winget did not return a matching version."
 
 
-def _get_latest_from_local_python(cycle: str) -> tuple[str, str]:
-    versions: list[str] = []
+def _get_latest_local_python_info(cycle: str) -> tuple[str, str, str]:
+    version_map: dict[str, str] = {}
     try:
         for item in find_system_pythons():
             py_path = str(item.get("path", "")).strip()
@@ -369,14 +369,19 @@ def _get_latest_from_local_python(cycle: str) -> tuple[str, str]:
                 continue
             ver = _parse_numeric_version(get_python_version(py_path))
             if ver.startswith(f"{cycle}."):
-                versions.append(ver)
+                version_map[ver] = py_path
     except Exception as exc:
-        return "", str(exc)
+        return "", "", str(exc)
 
-    best = _pick_latest(versions)
+    best = _pick_latest(list(version_map.keys()))
     if best:
-        return best, ""
-    return "", "No local Python in target cycle."
+        return best, version_map[best], ""
+    return "", "", "No local Python in target cycle."
+
+
+def _get_latest_from_local_python(cycle: str) -> tuple[str, str]:
+    ver, _, err = _get_latest_local_python_info(cycle)
+    return ver, err
 
 
 def get_latest_patch_for_cycle(runtime_kind: str, cycle: str, proxy_settings=None) -> tuple[str, str]:
@@ -516,16 +521,17 @@ def build_python_runtime_update_command(env_type: str, env_path: str, cycle: str
 
     if os.name == "nt":
         py_launcher = shutil.which("py")
-        if not py_launcher:
-            return None, "Python launcher 'py' is required to upgrade venv interpreter."
+        local_ver, local_sys_py, _ = _get_latest_local_python_info(cycle)
+
+        if not py_launcher and not local_sys_py:
+            return None, f"Python launcher 'py' or system Python for cycle {cycle} is required to upgrade venv interpreter."
 
         commands: list[list[str]] = []
 
         # Step 1: Update the system Python for this cycle via winget.
-        # This ensures py -X.Y has the latest patch to upgrade the venv against.
+        # This ensures py -X.Y or local system Python has the latest patch to upgrade the venv against.
         skip_winget = False
         if target_version:
-            local_ver, _ = _get_latest_from_local_python(cycle)
             if local_ver and compare_versions(local_ver, target_version) >= 0:
                 skip_winget = True
 
@@ -543,11 +549,13 @@ def build_python_runtime_update_command(env_type: str, env_path: str, cycle: str
             ])
         else:
             # winget not available or skipped — log a warning but still try venv upgrade.
-            # The venv will relink against whatever py -X.Y currently resolves to.
             pass
 
         # Step 2: Upgrade the venv to relink against the (now current) system Python.
-        commands.append([py_launcher, f"-{cycle}", "-m", "venv", "--upgrade", venv_root])
+        if local_sys_py:
+            commands.append([local_sys_py, "-m", "venv", "--upgrade", venv_root])
+        elif py_launcher:
+            commands.append([py_launcher, f"-{cycle}", "-m", "venv", "--upgrade", venv_root])
         return commands, ""
 
     py_cmd = shutil.which(f"python{cycle}")

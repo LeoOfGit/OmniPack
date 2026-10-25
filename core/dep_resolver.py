@@ -37,7 +37,10 @@ def get_dist_name(dist):
     except Exception:
         name = None
     if not name:
-        name = getattr(dist, 'name', None)
+        try:
+            name = getattr(dist, 'name', None)
+        except Exception:
+            name = None
     if not name:
         return None
     return str(name).strip()
@@ -49,7 +52,10 @@ def get_dist_version(dist):
     except Exception:
         version = None
     if not version:
-        version = getattr(dist, 'version', '')
+        try:
+            version = getattr(dist, 'version', '')
+        except Exception:
+            version = ''
     return str(version or '').strip()
 
 def split_requirement_marker(req_text):

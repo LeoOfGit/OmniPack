@@ -693,7 +693,7 @@ QLabel#ConsoleTitle {
     font-family: Consolas, monospace;
 }
 
-QTextEdit#ConsoleText {
+QTextEdit#ConsoleText, QTextEdit#TerminalText {
     background-color: hsv(0, 0, 0);
     border: none;
     padding: 6px;
@@ -869,7 +869,7 @@ QPushButton#NpmTagCard[state="both"] {
    ========================================================================== */
 
 /* These are used by ConsolePanel for syntax highlighting / 控制台日志语法着色 */
-QTextEdit#ConsoleText {
+LogTextEdit#ConsoleText {
     qproperty-system_color: hsv(207, 139, 238);
     qproperty-user_color: hsv(95, 97, 195);
     qproperty-error_color: hsv(355, 132, 224);

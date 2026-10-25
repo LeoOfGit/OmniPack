@@ -11,9 +11,11 @@ from core.pypi_cache import search_cached_packages, get_cache_status
 from core.winget_helpers import build_search_blurb, build_winget_command, parse_winget_table
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QPushButton, QCheckBox, QStackedWidget, QWidget, QFrame, QGridLayout
+    QPushButton, QCheckBox, QStackedWidget, QWidget, QFrame, QGridLayout,
+    QStyledItemDelegate, QStyle, QApplication
 )
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRect, QSize
+from PySide6.QtGui import QPainter, QFont, QColor
 
 class SearchWorker(QThread):
     results_ready = Signal(list)
@@ -165,6 +167,52 @@ class NpmChannelsWorker(QThread):
                 self.error_occurred.emit(str(e))
 
 
+class PackageItemDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        fm = option.fontMetrics
+        h = fm.height() * 2 + 14
+        return QSize(option.rect.width(), max(48, h))
+
+    def paint(self, painter: QPainter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        self.initStyleOption(option, index)
+        widget = option.widget
+        style = widget.style() if widget else QApplication.style()
+        style.drawPrimitive(QStyle.PE_PanelItemViewItem, option, painter, widget)
+
+        name = index.data(Qt.UserRole + 1) or ""
+        version = index.data(Qt.UserRole + 2) or ""
+        desc = index.data(Qt.UserRole + 3) or ""
+        is_selected = bool(option.state & QStyle.State_Selected)
+
+        title = f"{name} ({version})" if version else name
+        rect = option.rect.adjusted(8, 6, -8, -6)
+
+        # 标题 (加粗)
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        title_color = option.palette.highlightedText().color() if is_selected else option.palette.text().color()
+        painter.setPen(title_color)
+        fm = painter.fontMetrics()
+        title_rect = QRect(rect.left(), rect.top(), rect.width(), fm.height())
+        painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, title)
+
+        # 描述 (小字号、防溢出省略)
+        desc_font = QFont(option.font)
+        desc_font.setPointSize(max(8, option.font.pointSize() - 1))
+        painter.setFont(desc_font)
+        dfm = painter.fontMetrics()
+        desc_rect = QRect(rect.left(), title_rect.bottom() + 2, rect.width(), dfm.height())
+        desc_color = option.palette.highlightedText().color() if is_selected else QColor("#999999")
+        painter.setPen(desc_color)
+        elided = dfm.elidedText(desc, Qt.ElideRight, desc_rect.width())
+        painter.drawText(desc_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+
+        painter.restore()
+
+
 class AddPackageDialog(QDialog):
     _orphan_workers = set()
 
@@ -230,8 +278,31 @@ class AddPackageDialog(QDialog):
         ps_layout.addWidget(self.status_lbl)
 
         self.list_widget = QListWidget()
+        self.list_widget.setObjectName("PackageResultsList")
+        self.list_widget.setItemDelegate(PackageItemDelegate(self.list_widget))
+        self.list_widget.setStyleSheet("""
+            QListWidget#PackageResultsList {
+                background-color: hsv(0, 0, 18);
+                border: 1px solid hsv(0, 0, 45);
+                border-radius: 6px;
+                padding: 2px;
+                outline: none;
+            }
+            QListWidget#PackageResultsList::item {
+                border-radius: 4px;
+                margin: 1px 2px;
+            }
+            QListWidget#PackageResultsList::item:hover {
+                background-color: hsv(0, 0, 36);
+            }
+            QListWidget#PackageResultsList::item:selected {
+                background-color: hsv(206, 170, 95);
+            }
+        """)
         self.list_widget.itemSelectionChanged.connect(self._on_item_selected)
-        self.list_widget.itemDoubleClicked.connect(self._on_proceed)
+        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.list_widget.itemActivated.connect(self._on_item_double_clicked)
         ps_layout.addWidget(self.list_widget)
 
         # Pip specific options
@@ -322,6 +393,7 @@ class AddPackageDialog(QDialog):
             return
 
         if self._search_worker and self._search_worker.isRunning():
+            self._search_seq += 1
             self._search_worker.cancel()
             self._pending_search_query = query
             self.status_lbl.setText(f"Cancelling current search, queued '{query}'...")
@@ -355,29 +427,29 @@ class AddPackageDialog(QDialog):
             return
             
         self.status_lbl.setText(f"Found {len(results)} matches for '{self.search_input.text()}':")
+        current_text = self.search_input.text().strip().lower()
+        matched_item = None
         for r in results:
             item = QListWidgetItem()
-            item.setData(Qt.UserRole, r.get("target_id", r["name"]))
-            title = f"{r['name']} ({r['version']})"
-            desc = r['description']
-            if len(desc) > 80: desc = desc[:77] + "..."
+            target_id = r.get("target_id", r["name"])
+            name = r.get("name", "")
+            version = r.get("version", "")
+            desc = r.get("description", "").replace('\n', ' ')
+
+            item.setData(Qt.UserRole, target_id)
+            item.setData(Qt.UserRole + 1, name)
+            item.setData(Qt.UserRole + 2, version)
+            item.setData(Qt.UserRole + 3, desc)
             
-            widget = QWidget()
-            w_layout = QVBoxLayout(widget)
-            w_layout.setContentsMargins(5, 5, 5, 5)
-            w_layout.setSpacing(2)
-            
-            title_lbl = QLabel(title)
-            title_lbl.setStyleSheet("font-weight: bold;")
-            desc_lbl = QLabel(desc)
-            desc_lbl.setStyleSheet("color: #999; font-size: 11px;")
-            
-            w_layout.addWidget(title_lbl)
-            w_layout.addWidget(desc_lbl)
-            
-            item.setSizeHint(widget.sizeHint())
             self.list_widget.addItem(item)
-            self.list_widget.setItemWidget(item, widget)
+            if current_text and (target_id.lower() == current_text or name.lower() == current_text):
+                if matched_item is None:
+                    matched_item = item
+
+        if matched_item:
+            self.list_widget.blockSignals(True)
+            self.list_widget.setCurrentItem(matched_item)
+            self.list_widget.blockSignals(False)
 
     def _on_search_status(self, seq: int, status: str):
         if seq != self._search_seq:
@@ -389,14 +461,26 @@ class AddPackageDialog(QDialog):
             return
         self.status_lbl.setText(f"Search error: {err}")
 
-    def _on_item_selected(self):
-        items = self.list_widget.selectedItems()
-        if items:
-            pkgcmd = items[0].data(Qt.UserRole)
+    def _on_item_clicked(self, item: Optional[QListWidgetItem]):
+        if item is None:
+            return
+        pkgcmd = item.data(Qt.UserRole)
+        if pkgcmd:
+            self._search_timer.stop()
             self.search_input.blockSignals(True)
             self.search_input.setText(pkgcmd)
             self.search_input.blockSignals(False)
             self.proceed_btn_1.setEnabled(True)
+
+    def _on_item_selected(self):
+        items = self.list_widget.selectedItems()
+        if items:
+            self._on_item_clicked(items[0])
+
+    def _on_item_double_clicked(self, item: Optional[QListWidgetItem]):
+        if item:
+            self._on_item_clicked(item)
+        self._on_proceed()
 
     def _on_proceed(self):
         self._final_pkg_name = self.search_input.text().strip()

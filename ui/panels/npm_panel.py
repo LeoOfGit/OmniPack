@@ -29,7 +29,76 @@ class NpmDistTagsWorker(QThread):
         self.registry_url = registry_url
         self.proxy_settings = proxy_settings or {}
 
+    def _fetch_via_http(self) -> dict | None:
+        from managers.npm_manager import fetch_npm_dist_tags
+        return fetch_npm_dist_tags(self.pkg_name, self.registry_url, self.proxy_settings)
+    def _fetch_via_http_old(self) -> dict | None:
+        import urllib.request
+        import urllib.parse
+        import json
+        import ssl
+
+        registry = str(self.registry_url or "https://registry.npmjs.org").strip().rstrip("/")
+        quoted_pkg = urllib.parse.quote(self.pkg_name, safe="@")
+        
+        urls = [
+            f"{registry}/-/package/{quoted_pkg}/dist-tags",
+            f"{registry}/{quoted_pkg}",
+        ]
+
+        handlers = []
+        if self.proxy_settings and self.proxy_settings.get("enabled"):
+            targets = self.proxy_settings.get("targets", {})
+            if targets.get("npm", True):
+                http_proxy = self.proxy_settings.get("http_proxy", "")
+                https_proxy = self.proxy_settings.get("https_proxy", "") or http_proxy
+                proxies = {}
+                if http_proxy:
+                    proxies["http"] = http_proxy
+                if https_proxy:
+                    proxies["https"] = https_proxy
+                if proxies:
+                    handlers.append(urllib.request.ProxyHandler(proxies))
+
+        ctx = ssl.create_default_context()
+        if self.proxy_settings and self.proxy_settings.get("insecure"):
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "OmniPack",
+        }
+
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with opener.open(req, timeout=5) as resp:
+                    if resp.status == 200:
+                        raw = resp.read().decode("utf-8")
+                        payload = json.loads(raw)
+                        if isinstance(payload, dict):
+                            if "dist-tags" in payload and isinstance(payload["dist-tags"], dict):
+                                return payload["dist-tags"]
+                            if payload and all(isinstance(v, str) for v in payload.values()):
+                                return payload
+            except Exception:
+                continue
+        return None
+
     def run(self):
+        # 1. Try fast HTTP query directly to registry first
+        try:
+            http_data = self._fetch_via_http()
+            if isinstance(http_data, dict) and http_data:
+                self.tags_ready.emit(self.pkg_name, http_data, "")
+                return
+        except Exception:
+            pass
+
+        # 2. Fallback to CLI npm view
         npm_path = NpmBaseHelper.find_npm()
         if not npm_path:
             self.tags_ready.emit(self.pkg_name, {}, "npm not found")
@@ -44,6 +113,7 @@ class NpmDistTagsWorker(QThread):
                 capture_output=True,
                 text=True,
                 timeout=10,
+                shell=(os.name == "nt"),
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 env=merge_env_for_command(cmd, proxy_settings=self.proxy_settings),
             )
@@ -65,6 +135,8 @@ class RuntimeInstallerWorker(BaseCmdWorker):
     """Download and run the official runtime installer as a winget fallback."""
 
     installer_done = Signal(bool, str)  # success, message
+    progress_changed = Signal(int, int, int, float, float)  # step_idx, downloaded, total, speed, eta
+    step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
 
     def __init__(self, runtime_kind: str, version: str, proxy_settings=None):
         super().__init__()
@@ -74,13 +146,35 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
     def run(self):
         try:
+            self.step_changed.emit(1, "获取源", 4)
             label = "Node.js" if self.runtime_kind == "node" else "Python"
             self._log(
                 f"Downloading {label} {self.version} installer...",
                 "system",
             )
 
+            import time
+            start_time = time.monotonic()
+            last_downloaded = 0
+            last_time = start_time
+
             def _progress(downloaded: int, total: int):
+                nonlocal last_downloaded, last_time
+                now = time.monotonic()
+                elapsed = now - start_time
+                interval_time = now - last_time
+                
+                if interval_time > 0:
+                    speed = (downloaded - last_downloaded) / interval_time
+                else:
+                    speed = downloaded / elapsed if elapsed > 0 else 0.0
+                    
+                eta = (total - downloaded) / speed if speed > 0 and total > 0 else 0.0
+                self.progress_changed.emit(2, downloaded, total, speed, eta)
+                
+                last_downloaded = downloaded
+                last_time = now
+
                 if total:
                     pct = downloaded * 100 // total
                     self._log(
@@ -93,6 +187,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
                         "system",
                     )
 
+            self.step_changed.emit(2, "下载包", 4)
             installer_path, err = download_runtime_installer(
                 self.runtime_kind,
                 self.version,
@@ -107,12 +202,18 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
             self._log(f"✓ Downloaded to {installer_path}", "success")
 
+            self.step_changed.emit(3, "校验签名", 4)
+            self.progress_changed.emit(3, 0, 0, 0.0, 0.0)
+
             cmd, cmd_err = build_installer_run_command(installer_path, self.runtime_kind)
             if cmd_err:
                 self.success = False
                 self._log(f"✗ {cmd_err}", "error")
                 self.installer_done.emit(False, cmd_err)
                 return
+
+            self.step_changed.emit(4, "系统安装", 4)
+            self.progress_changed.emit(4, 0, 0, 0.0, 0.0)
 
             self._log("Running installer (may require administrator privileges)...", "system")
             self._run_command(cmd)
@@ -286,8 +387,30 @@ class NpmPanel(BasePanel):
             self.npm_mgr.reload_envs()
             envs = self.npm_mgr.list_environments()
 
+            self._total_scan_count = len(envs) * 2 if envs else 2
+            self._scanned_envs_count = 0
+
+            step_names = []
+            if envs:
+                for e in envs:
+                    step_names.append(f"Scan Local: {e.name}")
+                for e in envs:
+                    step_names.append(f"Check Updates: {e.name}")
+            else:
+                step_names = ["Scan Local", "Check Updates"]
+
+            self.task_monitor.start_task(
+                task_name="Scan NPM Environments",
+                total_steps=self._total_scan_count,
+                step_names=step_names,
+                escape_url=""
+            )
+
+            from managers.npm_manager import NpmBaseHelper
+            npm_found = bool(NpmBaseHelper.find_npm())
+
             force_show = getattr(self.config_mgr.config, "force_show_setup", False)
-            if force_show:
+            if force_show or not npm_found:
                 self.setup_widget.show()
             else:
                 self.setup_widget.hide()
@@ -316,7 +439,8 @@ class NpmPanel(BasePanel):
                 self._env_cards[norm_path] = card
 
                 card.refresh_requested.connect(self._refresh_single_env)
-                card.runtime_update_requested.connect(self._update_runtime_in_env)
+                card.runtime_update_requested.connect(lambda p: self._update_runtime_in_env(p, with_rebuild=False))
+                card.runtime_update_with_rebuild_requested.connect(lambda p: self._update_runtime_in_env(p, with_rebuild=True))
                 card.update_all_requested.connect(self._update_all_in_env)
                 card.update_package_requested.connect(lambda p, c, e: self._start_pkg_update(p, c, e))
                 card.remove_package_requested.connect(self._start_pkg_remove)
@@ -348,6 +472,15 @@ class NpmPanel(BasePanel):
             self.refresh_btn.setEnabled(True)
 
     def _on_env_scanned(self, env: Environment):
+        self._scanned_envs_count = getattr(self, "_scanned_envs_count", 0) + 1
+        total_scans = getattr(self, "_total_scan_count", 1)
+        self.task_monitor.update_progress(
+            current_step=min(self._scanned_envs_count, total_scans),
+            downloaded=min(self._scanned_envs_count, total_scans),
+            total=total_scans,
+            speed=0.0,
+            eta=0.0
+        )
         norm_key = self._path_key(env.path)
         if norm_key in self._env_cards:
             card = self._env_cards[norm_key]
@@ -360,6 +493,15 @@ class NpmPanel(BasePanel):
              self.npm_mgr.check_updates(env)
 
     def _on_updates_checked(self, env: Environment):
+        self._scanned_envs_count = getattr(self, "_scanned_envs_count", 0) + 1
+        total_scans = getattr(self, "_total_scan_count", 1)
+        self.task_monitor.update_progress(
+            current_step=min(self._scanned_envs_count, total_scans),
+            downloaded=min(self._scanned_envs_count, total_scans),
+            total=total_scans,
+            speed=0.0,
+            eta=0.0
+        )
         norm_key = self._path_key(env.path)
         if norm_key in self._env_cards:
             card = self._env_cards[norm_key]
@@ -423,6 +565,7 @@ class NpmPanel(BasePanel):
 
     def _check_all_tasks_done(self):
         if not self.npm_mgr._active_workers:
+            self.task_monitor.finish_task(success=True)
             self.refresh_btn.setEnabled(True)
             self._log("All tasks completed.", "system")
             self._update_status_counts()
@@ -458,11 +601,13 @@ class NpmPanel(BasePanel):
                         if exit_code != 0:
                             self._log(f"Command failed with exit code {exit_code}. Doing full refresh instead of optimistic.", "error")
                             self._refresh_single_env(env.path)
+
                         else:
                             refresh_names = list(op.get("refresh_names") or [])
                             if op.get("force_full_refresh") or not refresh_names:
                                 self._log("Fast refresh could not safely resolve npm package identities. Falling back to full refresh.", "system")
                                 self._refresh_single_env(env.path)
+
                             else:
                                 self.npm_mgr.scan_specific_packages(env, refresh_names)
                 except Exception as e:
@@ -470,6 +615,7 @@ class NpmPanel(BasePanel):
                     env = self._find_env_by_path(self.npm_mgr.environments, op["env_path"])
                     if env:
                         self._refresh_single_env(env.path)
+
             else:
                 remaining_ops.append(op)
                 
@@ -555,18 +701,43 @@ class NpmPanel(BasePanel):
         target_key = self._path_key(env_path)
         env = self._find_env_by_path(self.npm_mgr.environments, env_path)
         if env:
+            self._total_scan_count = 2
+            self._scanned_envs_count = 0
+            if not self.task_monitor.active:
+                self.task_monitor.start_task(
+                    task_name=f"Refresh Env: {env.name}",
+                    total_steps=2,
+                    step_names=["Scan Local Packages", "Check Package Updates"],
+                    escape_url=""
+                )
+                self.task_monitor.update_progress(1, 0, 2, 0.0, 0.0)
             self._log(f"Refreshing {env.name}...", "system")
             env.is_scanned = False
             if target_key in self._env_cards:
                 self._env_cards[target_key]._pkgs_loaded = False
             self.npm_mgr.scan_environment(env)
 
-    def _update_runtime_in_env(self, env_path: str):
+    def _update_runtime_in_env(self, env_path: str, with_rebuild: bool = False):
         env = self._find_env_by_path(self.npm_mgr.environments, env_path)
         if not env:
             return
 
         current_ver = getattr(env, "runtime_version", "") or "Unknown"
+        
+        # 拦截：当环境损坏（即未安装 Node.js）或者版本未知时，询问并触发新装流程
+        if getattr(env, "is_broken", False) or current_ver == "Unknown":
+            reply = QMessageBox.question(
+                self,
+                "Node.js Runtime Missing",
+                "Node.js runtime is not detected on your system.\n\n"
+                "Would you like to download and install the latest stable version of Node.js?",
+                QMessageBox.Yes | QMessageBox.No
+            )
+            if reply == QMessageBox.Yes:
+                self.console.log_divider("INSTALLING NODE.JS RUNTIME")
+                self._start_installer_download("node", "latest", env_path)
+            return
+
         is_major = bool(getattr(env, "runtime_has_major_update", False))
         is_patch = bool(getattr(env, "runtime_has_update", False))
         latest_ver = (
@@ -605,37 +776,89 @@ class NpmPanel(BasePanel):
             msg_box.setWindowTitle(title)
             msg_box.setText(
                 base_msg + "\n\nnvm-windows is detected. How would you like to update?\n\n"
-                "• nvm — use nvm to install the new version (keeps nvm management)\n"
-                "• winget — use winget to install directly (may bypass nvm)"
+                "• NVM — Use NVM to install the new version (keeps NVM management)\n"
+                "• MSI Installer — Download and run the official MSI installer directly (may override/bypass NVM)"
             )
-            nvm_btn = msg_box.addButton("nvm", QMessageBox.AcceptRole)
-            winget_btn = msg_box.addButton("winget", QMessageBox.ActionRole)
-            cancel_btn = msg_box.addButton("Cancel", QMessageBox.RejectRole)
+            nvm_btn = msg_box.addButton("NVM", QMessageBox.AcceptRole)
+            msi_btn = msg_box.addButton("MSI Installer", QMessageBox.ActionRole)
+            cancel_btn = msg_box.addButton("取消 (Cancel)", QMessageBox.RejectRole)
             msg_box.exec()
             clicked = msg_box.clickedButton()
             if clicked == cancel_btn:
                 return
             use_nvm = (clicked == nvm_btn)
         else:
+            msi_msg = base_msg + "\n\nThis will download the official Node.js MSI installer and run it locally to update."
             reply = QMessageBox.question(
                 self,
                 title,
-                base_msg,
+                msi_msg,
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
                 return
 
-        method = "nvm" if use_nvm else "winget"
+        method = "nvm" if use_nvm else "msi"
         self.console.log_divider(f"RUNTIME UPDATE (Node.js) via {env.name} [{method}]")
-        self.npm_mgr.update_runtime(env, use_nvm=use_nvm)
+        env._needs_rebuild = with_rebuild
+
+        is_major = bool(getattr(env, "runtime_has_major_update", False))
+        target_ver = env.runtime_major_latest_version if is_major else env.runtime_latest_version
+
+        if use_nvm:
+            worker = self.npm_mgr.update_runtime(env, use_nvm=use_nvm)
+            from core.runtime_update import parse_cycle
+            if is_major:
+                c_cycle = parse_cycle("node", env.runtime_major_latest_version)
+            else:
+                c_cycle = env.runtime_cycle or parse_cycle("node", env.runtime_version)
+
+            from core.runtime_update import build_node_runtime_update_command_nvm
+            commands, _ = build_node_runtime_update_command_nvm(c_cycle, target_version=target_ver)
+            total_steps = len(commands) if commands else 1
+            
+            step_names = []
+            for i, cmd in enumerate(commands or []):
+                step_name = "Upgrade Node.js"
+                if "nvm" in cmd:
+                    if "install" in cmd:
+                        step_name = "NVM Install"
+                    elif "use" in cmd:
+                        step_name = "NVM Use"
+                step_names.append(step_name)
+            if not step_names:
+                step_names = ["Upgrade Node.js"]
+
+            self.task_monitor.start_task(
+                task_name=f"Upgrade Node.js {target_ver or 'Latest'}",
+                total_steps=total_steps,
+                step_names=step_names,
+                escape_url="https://nodejs.org/en/download/"
+            )
+
+            worker.step_changed.connect(
+                lambda step_idx, step_name, total_steps: self.task_monitor.update_progress(
+                    step_idx, 0, 0, 0, 0
+                )
+            )
+            worker.progress_changed.connect(
+                lambda step_idx, downloaded, total, speed, eta: self.task_monitor.update_progress(
+                    step_idx, downloaded, total, speed, eta
+                )
+            )
+        else:
+            self._start_installer_download("node", target_ver, env.path)
 
     def _on_runtime_update_done(self, env_path: str, success: bool, message: str,
                                  winget_failed: bool = False, target_version: str = ""):
+        self.task_monitor.finish_task(success=success, message=message)
         env = self._find_env_by_path(self.npm_mgr.environments, env_path)
         env_name = env.name if env else env_path
         if success:
             self._log(f"Node.js runtime update finished (triggered by {env_name}).", "success")
+            if getattr(env, "_needs_rebuild", False):
+                env._needs_rebuild = False
+                self._start_npm_rebuild(env)
         elif winget_failed and target_version:
             self._log(
                 f"Node.js runtime update failed (triggered by {env_name}): {message}",
@@ -651,22 +874,50 @@ class NpmPanel(BasePanel):
             for item in self.npm_mgr.environments:
                 self._refresh_single_env(item.path)
 
+    def _start_npm_rebuild(self, env):
+        import subprocess
+        from PySide6.QtCore import QThread, Signal
+
+        class RebuildThread(QThread):
+            finished_sig = Signal(bool, str)
+            def run(self):
+                try:
+                    res = subprocess.run(["npm", "rebuild"], cwd=env.path, capture_output=True, text=True, shell=True)
+                    if res.returncode == 0:
+                        self.finished_sig.emit(True, "Rebuild completed successfully.")
+                    else:
+                        self.finished_sig.emit(False, res.stderr or "Unknown error during rebuild.")
+                except Exception as e:
+                    self.finished_sig.emit(False, str(e))
+
+        self.console.log_divider(f"NPM REBUILD in {env.name}")
+        self._log("Starting npm rebuild for native addons...", "system")
+        self._rebuild_thread = RebuildThread()
+        def on_done(success, msg):
+            if success:
+                self._log(f"npm rebuild success: {msg}", "success")
+                self._refresh_single_env(env.path)
+            else:
+                self._log(f"npm rebuild failed: {msg}", "error")
+        self._rebuild_thread.finished_sig.connect(on_done)
+        self._rebuild_thread.start()
+
     def _offer_installer_fallback(self, runtime_kind: str, version: str, env_path: str):
         """Show a dialog offering to download and run the official installer."""
         label = "Node.js" if runtime_kind == "node" else "Python"
         url = get_node_installer_url(version) if runtime_kind == "node" else ""
         msg = (
-            f"winget is unable to access its package source.\n\n"
-            f"Would you like to download the official {label} {version} installer "
-            f"and run it instead?\n\n"
-            f"This will download ~30 MB and run the installer (may need admin rights)."
+            f"winget 无法完成 {label} 的自动升级（本地可能未通过 winget 托管，或源暂未收录该版本）。\n\n"
+            f"是否直接下载官方 {label} {version} 安装程序并执行就地升级？\n\n"
+            f"• 将自动下载官方安装包（约 25~30 MB）并静默执行安装升级。\n"
+            f"• 升级将保留现有环境配置（可能需要管理员权限）。"
         )
         msg_box = QMessageBox(self)
-        msg_box.setWindowTitle("winget Unavailable — Installer Fallback")
+        msg_box.setWindowTitle(f"{label} 更新备选方案 — 官方安装程序")
         msg_box.setText(msg)
-        download_btn = msg_box.addButton("Download && Install", QMessageBox.AcceptRole)
-        open_btn = msg_box.addButton("Open Download Page", QMessageBox.ActionRole)
-        cancel_btn = msg_box.addButton("Cancel", QMessageBox.RejectRole)
+        download_btn = msg_box.addButton("下载并安装 (Download & Install)", QMessageBox.AcceptRole)
+        open_btn = msg_box.addButton("打开官网下载页 (Open Webpage)", QMessageBox.ActionRole)
+        cancel_btn = msg_box.addButton("取消 (Cancel)", QMessageBox.RejectRole)
         msg_box.exec()
         clicked = msg_box.clickedButton()
 
@@ -691,9 +942,40 @@ class NpmPanel(BasePanel):
         self._installer_worker.installer_done.connect(
             lambda success, msg: self._on_installer_done(success, msg)
         )
+
+        label = "Node.js" if runtime_kind == "node" else "Python"
+        from core.runtime_update import get_python_installer_url, get_node_installer_url
+        try:
+            escape_url = get_node_installer_url(version) if runtime_kind == "node" else get_python_installer_url(version)
+        except Exception:
+            escape_url = "https://nodejs.org/en/download/" if runtime_kind == "node" else "https://www.python.org/downloads/"
+
+        self.task_monitor.start_task(
+            task_name=f"Install {label} {version}",
+            total_steps=4,
+            step_names=["Fetch Release", "Download Pkg", "Verify Signature", "System Install"],
+            escape_url=escape_url
+        )
+
+        self._installer_worker.step_changed.connect(
+            lambda step_idx, step_name, total_steps: self.task_monitor.update_progress(
+                step_idx, 0, 0, 0, 0
+            )
+        )
+        self._installer_worker.progress_changed.connect(
+            lambda step_idx, downloaded, total, speed, eta: self.task_monitor.update_progress(
+                step_idx, downloaded, total, speed, eta
+            )
+        )
+
         self._installer_worker.start()
 
     def _on_installer_done(self, success: bool, message: str):
+        if success:
+            self.task_monitor.finish_task(success=True)
+        else:
+            self.task_monitor.finish_task(success=False, message=message)
+
         if hasattr(self, "setup_widget"):
             self.setup_widget.reset_state()
             
@@ -730,11 +1012,12 @@ class NpmPanel(BasePanel):
     def _start_pkg_update(self, pkg_name: str, channel: str, env_path: str):
         env = self._find_env_by_path(self.npm_mgr.environments, env_path)
         if env:
-            self.console.log_divider(f"UPDATE {pkg_name}@{channel}")
+            clean_name = str(pkg_name or "").split(":", 1)[0].strip()
+            self.console.log_divider(f"UPDATE {clean_name}@{channel}")
             import uuid
             marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": [pkg_name], "marker": marker})
-            spec = f"{pkg_name}@{channel}"
+            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": [clean_name], "marker": marker})
+            spec = f"{clean_name}@{channel}"
             cmd_list = self.npm_mgr.build_update_command(env, [spec])
             from core.terminal.command_renderer import ShellCommandRenderer
             shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
@@ -745,17 +1028,18 @@ class NpmPanel(BasePanel):
     def _start_pkg_remove(self, pkg_name: str, env_path: str):
         env = self._find_env_by_path(self.npm_mgr.environments, env_path)
         if env:
+            clean_name = str(pkg_name or "").split(":", 1)[0].strip()
             reply = QMessageBox.question(
                 self, "Confirm Uninstall",
-                f"Uninstall {pkg_name} from {env.name}?",
+                f"Uninstall {clean_name} from {env.name}?",
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply == QMessageBox.Yes:
-                self.console.log_divider(f"UNINSTALL {pkg_name}")
+                self.console.log_divider(f"UNINSTALL {clean_name}")
                 import uuid
                 marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-                self._active_operations.append({"env_path": env.path, "type": "remove", "pkgs": [pkg_name], "marker": marker})
-                cmd_list = self.npm_mgr.build_remove_command(env, [pkg_name])
+                self._active_operations.append({"env_path": env.path, "type": "remove", "pkgs": [clean_name], "marker": marker})
+                cmd_list = self.npm_mgr.build_remove_command(env, [clean_name])
                 from core.terminal.command_renderer import ShellCommandRenderer
                 shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
                 cmd_str = ShellCommandRenderer.render(cmd_list, shell_name)
@@ -984,7 +1268,8 @@ class NpmPanel(BasePanel):
                 self._env_cards[key] = card
 
                 card.refresh_requested.connect(self._refresh_single_env)
-                card.runtime_update_requested.connect(self._update_runtime_in_env)
+                card.runtime_update_requested.connect(lambda p: self._update_runtime_in_env(p, with_rebuild=False))
+                card.runtime_update_with_rebuild_requested.connect(lambda p: self._update_runtime_in_env(p, with_rebuild=True))
                 card.update_all_requested.connect(self._update_all_in_env)
                 card.update_package_requested.connect(lambda p, c, e: self._start_pkg_update(p, c, e))
                 card.remove_package_requested.connect(self._start_pkg_remove)
@@ -1014,41 +1299,45 @@ class NpmPanel(BasePanel):
         env = self._find_env_by_path(self.npm_mgr.environments, env_path)
         if not env:
             return
-        pkg = next((p for p in env.packages if p.name == pkg_name), None)
+        clean_name = str(pkg_name or "").split(":", 1)[0].strip()
+        pkg = next((p for p in env.packages if p.name == clean_name or p.name == pkg_name), None)
         if not pkg:
             return
 
         if not getattr(pkg, "metadata", None):
             pkg.metadata = {}
 
-        channel_versions = pkg.metadata.get("channel_versions") if getattr(pkg, "metadata", None) else None
-        if not isinstance(channel_versions, dict) or not channel_versions:
-            self._log(f"Loading dist-tags for {pkg.name}...", "system")
-            self._fetch_pkg_channel_versions_async(pkg.name, env_path)
-            return
-
-        self._open_config_package_dialog(env, pkg, channel_versions)
+        channel_versions = pkg.metadata.get("channel_versions")
+        self._open_config_package_dialog(env, pkg, channel_versions if isinstance(channel_versions, dict) else {})
 
     def _open_config_package_dialog(self, env: Environment, pkg: Package, channel_versions: dict | None = None):
-        channel_versions = channel_versions or {}
+        channel_versions = dict(channel_versions) if isinstance(channel_versions, dict) else {}
         pkg_name = pkg.name
 
-        channels = pkg.metadata.get("channels_available", ["latest"]) if getattr(pkg, "metadata", None) else ["latest"]
+        channels = list(pkg.metadata.get("channels_available", ["latest"]) if getattr(pkg, "metadata", None) else ["latest"])
         if channel_versions:
             discovered = list(channel_versions.keys())
             others = [c for c in discovered if c != "latest"]
             others.sort()
             channels = (["latest"] if "latest" in discovered else []) + others
-            pkg.metadata["channels_available"] = channels
+            pkg.metadata["channels_available"] = list(channels)
         if not channels:
             channels = ["latest"]
 
-        current_ch = pkg.metadata.get("channel", "latest") if getattr(pkg, "metadata", None) else "latest"
+        from managers.npm_manager import detect_channel
+        detected_ch = detect_channel(pkg.version, dist_tags=channel_versions)
+        current_ch = pkg.metadata.get("channel") if getattr(pkg, "metadata", None) else None
+        if not current_ch or (current_ch == "latest" and detected_ch != "latest"):
+            current_ch = detected_ch
+            if getattr(pkg, "metadata", None):
+                pkg.metadata["channel"] = current_ch
+        if not current_ch:
+            current_ch = "latest"
         if current_ch not in channels:
             channels = [current_ch] + [c for c in channels if c != current_ch]
 
         from PySide6.QtWidgets import (
-            QDialog, QVBoxLayout, QFormLayout, QLineEdit, QDialogButtonBox,
+            QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QDialogButtonBox,
             QLabel, QGridLayout, QWidget, QPushButton
         )
         dialog = QDialog(self)
@@ -1064,7 +1353,22 @@ class NpmPanel(BasePanel):
         form.addRow("Description:", desc_edit)
         layout.addLayout(form)
 
-        layout.addWidget(QLabel("Target Tag (one-click):"))
+        tags_header_layout = QHBoxLayout()
+        tags_header_layout.setContentsMargins(0, 0, 0, 0)
+        tags_title_lbl = QLabel("Target Tag (one-click):")
+        tags_header_layout.addWidget(tags_title_lbl)
+
+        tags_status_lbl = QLabel("<span style='color: #4cc9f0; font-size: 11px;'>[正在联网查询最新版本...]</span>")
+        tags_header_layout.addWidget(tags_status_lbl)
+        tags_header_layout.addStretch()
+
+        refresh_tags_btn = QPushButton("↻")
+        refresh_tags_btn.setObjectName("ActionBtnConfigRefresh")
+        refresh_tags_btn.setFixedSize(24, 24)
+        refresh_tags_btn.setToolTip("重新查询最新 Tags 及版本号")
+        tags_header_layout.addWidget(refresh_tags_btn)
+
+        layout.addLayout(tags_header_layout)
 
         tag_cards = QWidget()
         tag_grid = QGridLayout(tag_cards)
@@ -1089,18 +1393,6 @@ class NpmPanel(BasePanel):
             if ch == current_ch and pkg.version:
                 return str(pkg.version)
             return "-"
-
-        for idx, ch in enumerate(channels):
-            ver = _format_version(ch)
-            card = QPushButton(f"{ch}\n{ver}")
-            card.setObjectName("NpmTagCard")
-            card.setCheckable(True)
-            card.setMinimumHeight(56)
-            card.clicked.connect(lambda _checked=False, c=ch: _select_target(c))
-            card_buttons[ch] = card
-            row = idx // columns
-            col = idx % columns
-            tag_grid.addWidget(card, row, col)
 
         is_global = env.type == "global"
         state_lbl = QLabel("")
@@ -1130,8 +1422,81 @@ class NpmPanel(BasePanel):
             target_ch["value"] = ch
             _refresh_target_ui()
 
-        _refresh_target_ui()
-        
+        def _render_tags(tag_list):
+            while tag_grid.count():
+                item = tag_grid.takeAt(0)
+                w = item.widget()
+                if w:
+                    w.deleteLater()
+            card_buttons.clear()
+            for idx, ch in enumerate(tag_list):
+                ver = _format_version(ch)
+                card = QPushButton(f"{ch}\n{ver}")
+                card.setObjectName("NpmTagCard")
+                card.setCheckable(True)
+                card.setMinimumHeight(56)
+                card.clicked.connect(lambda _checked=False, c=ch: _select_target(c))
+                card_buttons[ch] = card
+                row = idx // columns
+                col = idx % columns
+                tag_grid.addWidget(card, row, col)
+            _refresh_target_ui()
+
+        _render_tags(channels)
+
+        def _fetch_tags():
+            tags_status_lbl.setText("<span style='color: #4cc9f0; font-size: 11px;'>[正在联网查询最新版本...]</span>")
+            refresh_tags_btn.setEnabled(False)
+            worker = NpmDistTagsWorker(
+                pkg_name,
+                registry_url=resolve_npm_registry_url(self.config_mgr),
+                proxy_settings=getattr(self.config_mgr.config, "proxy_settings", {}) or {},
+                parent=dialog,
+            )
+            def _on_tags_loaded(name, data, error):
+                refresh_tags_btn.setEnabled(True)
+                if not dialog.isVisible():
+                    return
+                if isinstance(data, dict) and data:
+                    pkg.metadata["channel_versions"] = data
+                    pkg.metadata["channel_versions_loaded"] = True
+                    channel_versions.clear()
+                    channel_versions.update(data)
+                    discovered = list(data.keys())
+                    others = sorted(c for c in discovered if c != "latest")
+                    new_channels = (["latest"] if "latest" in discovered else []) + others
+                    pkg.metadata["channels_available"] = list(new_channels)
+                    channels.clear()
+                    channels.extend(new_channels)
+                    from managers.npm_manager import detect_channel
+                    detected_tag = detect_channel(pkg.version, dist_tags=data)
+                    if target_ch["value"] not in channels or (target_ch["value"] == "latest" and detected_tag != "latest" and detected_tag in channels):
+                        target_ch["value"] = detected_tag if detected_tag in channels else ("latest" if "latest" in channels else channels[0])
+
+
+                    from managers.npm_manager import is_newer_semver
+                    active_ch = target_ch["value"]
+                    tag_target = data.get(active_ch)
+                    if tag_target and is_newer_semver(tag_target, pkg.version):
+                        pkg.latest_version = tag_target
+                        pkg.has_update = True
+                    else:
+                        pkg.latest_version = ""
+                        pkg.has_update = False
+
+                    _render_tags(channels)
+                    tags_status_lbl.setText("<span style='color: #4CAF50; font-size: 11px;'>✓ 已更新最新版本</span>")
+                else:
+                    err_msg = error or "无数据"
+                    tags_status_lbl.setText(f"<span style='color: #FF9800; font-size: 11px;'>⚠ 刷新失败 ({err_msg})，使用缓存</span>")
+
+            worker.tags_ready.connect(_on_tags_loaded)
+            worker.start()
+
+        refresh_tags_btn.clicked.connect(_fetch_tags)
+        # Always asynchronously fetch latest dist-tags from registry on open
+        _fetch_tags()
+
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(dialog.accept)
         btns.rejected.connect(dialog.reject)
@@ -1141,7 +1506,7 @@ class NpmPanel(BasePanel):
             new_disp = disp_name_edit.text()
             new_desc = desc_edit.text()
             new_ch = target_ch["value"]
-            
+
             # Save to config if global app
             if is_global and hasattr(self.config_mgr.config, "npm_apps"):
                 apps_dict = getattr(self.config_mgr.config, "npm_apps", None)
@@ -1151,22 +1516,29 @@ class NpmPanel(BasePanel):
                     apps_dict[pkg_name]["display_name"] = new_disp
                     apps_dict[pkg_name]["description"] = new_desc
                     apps_dict[pkg_name]["channel"] = new_ch
-                    apps_dict[pkg_name]["channels_available"] = channels
-                    if isinstance(channel_versions, dict):
-                        apps_dict[pkg_name]["channel_versions"] = channel_versions
+                    apps_dict[pkg_name]["channels_available"] = list(channels)
+                    if isinstance(channel_versions, dict) and channel_versions:
+                        apps_dict[pkg_name]["channel_versions"] = dict(channel_versions)
                     self.config_mgr.save_config()
-            
+
             if not hasattr(pkg, "metadata") or pkg.metadata is None:
                 pkg.metadata = {}
             pkg.metadata["display_name"] = new_disp
             pkg.metadata["description"] = new_desc
             pkg.metadata["channel"] = new_ch
-            pkg.metadata["channels_available"] = channels
-            if isinstance(channel_versions, dict):
-                pkg.metadata["channel_versions"] = channel_versions
-            
+            pkg.metadata["channels_available"] = list(channels)
+            if isinstance(channel_versions, dict) and channel_versions:
+                pkg.metadata["channel_versions"] = dict(channel_versions)
+                from managers.npm_manager import is_newer_semver
+                tag_target = channel_versions.get(new_ch)
+                if tag_target and is_newer_semver(tag_target, pkg.version):
+                    pkg.latest_version = tag_target
+                    pkg.has_update = True
+                else:
+                    pkg.latest_version = ""
+                    pkg.has_update = False
+
             if new_ch != current_ch:
-                # Need to update because channel changed
                 self._start_pkg_update(pkg_name, new_ch, env.path)
             else:
                 self._refresh_single_env(env.path)
@@ -1174,6 +1546,11 @@ class NpmPanel(BasePanel):
     def _fetch_pkg_channel_versions_async(self, pkg_name: str, env_path: str):
         for worker in self._dist_tags_workers:
             if getattr(worker, "_pkg_name", None) == pkg_name and getattr(worker, "_env_path", None) == env_path:
+                env = self._find_env_by_path(self.npm_mgr.environments, env_path)
+                if env:
+                    pkg = next((p for p in env.packages if p.name == pkg_name), None)
+                    if pkg:
+                        self._open_config_package_dialog(env, pkg, {})
                 return
 
         worker = NpmDistTagsWorker(
@@ -1199,6 +1576,8 @@ class NpmPanel(BasePanel):
             return
         if not getattr(pkg, "metadata", None):
             pkg.metadata = {}
+
+        pkg.metadata["channel_versions_loaded"] = True
 
         if isinstance(channel_versions, dict) and channel_versions:
             pkg.metadata["channel_versions"] = channel_versions

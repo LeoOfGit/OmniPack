@@ -112,9 +112,11 @@ def test_pwsh_marker_execution():
         return
     cmd = ["cmd.exe", "/c", "exit 42"]
     res = ShellCommandRenderer.render(cmd, "powershell")
-    marker_cmd = ShellCommandRenderer.append_marker(res, "MARKER", "powershell", True)
+    import uuid
+    marker_name = f"MARKER_{uuid.uuid4().hex}"
+    marker_cmd = ShellCommandRenderer.append_marker(res, marker_name, "powershell", True)
     
-    marker_file = os.path.join(tempfile.gettempdir(), "MARKER.done")
+    marker_file = os.path.join(tempfile.gettempdir(), f"{marker_name}.done")
     if os.path.exists(marker_file):
         os.remove(marker_file)
         
@@ -173,9 +175,11 @@ def test_cmd_marker_execution():
         return
     cmd = ["cmd.exe", "/c", "exit 42"]
     res = ShellCommandRenderer.render(cmd, "cmd.exe")
-    marker_cmd = ShellCommandRenderer.append_marker(res, "MARKER", "cmd.exe", True)
+    import uuid
+    marker_name = f"MARKER_{uuid.uuid4().hex}"
+    marker_cmd = ShellCommandRenderer.append_marker(res, marker_name, "cmd.exe", True)
     
-    marker_file = os.path.join(tempfile.gettempdir(), "MARKER.done")
+    marker_file = os.path.join(tempfile.gettempdir(), f"{marker_name}.done")
     if os.path.exists(marker_file):
         os.remove(marker_file)
         
@@ -461,7 +465,9 @@ def test_cmd_marker_pywinpty():
     
     cmd = ["cmd.exe", "/c", "exit 42"]
     res = ShellCommandRenderer.render(cmd, "cmd.exe")
-    marker_cmd = ShellCommandRenderer.append_marker(res, "MARKER", "cmd.exe", True)
+    import uuid
+    marker_name = f"MARKER_{uuid.uuid4().hex}"
+    marker_cmd = ShellCommandRenderer.append_marker(res, marker_name, "cmd.exe", True)
     
     pty = PtyProcess.spawn("cmd.exe")
     
@@ -474,14 +480,14 @@ def test_cmd_marker_pywinpty():
     
     # Wait for the marker file to appear
     import tempfile
-    marker_file = os.path.join(tempfile.gettempdir(), "MARKER.done")
+    marker_file = os.path.join(tempfile.gettempdir(), f"{marker_name}.done")
     if os.path.exists(marker_file):
         os.remove(marker_file)
 
     output = ""
     for _ in range(20):
         try:
-            output += pty.read(1024)
+            pass
         except Exception:
             pass
         if os.path.exists(marker_file):
@@ -655,7 +661,9 @@ def test_cmd_marker_pywinpty():
     
     cmd = ["cmd.exe", "/c", "exit 42"]
     res = ShellCommandRenderer.render(cmd, "cmd.exe")
-    marker_cmd = ShellCommandRenderer.append_marker(res, "MARKER", "cmd.exe", True)
+    import uuid
+    marker_name = f"MARKER_{uuid.uuid4().hex}"
+    marker_cmd = ShellCommandRenderer.append_marker(res, marker_name, "cmd.exe", True)
     
     pty = PtyProcess.spawn("cmd.exe")
     
@@ -668,16 +676,11 @@ def test_cmd_marker_pywinpty():
     
     # Wait for the marker file to appear
     import tempfile
-    marker_file = os.path.join(tempfile.gettempdir(), "MARKER.done")
+    marker_file = os.path.join(tempfile.gettempdir(), f"{marker_name}.done")
     if os.path.exists(marker_file):
         os.remove(marker_file)
 
-    output = ""
-    for _ in range(20):
-        try:
-            output += pty.read(1024)
-        except Exception:
-            pass
+    for _ in range(50):
         if os.path.exists(marker_file):
             break
         time.sleep(0.1)
@@ -897,3 +900,351 @@ def test_winget_pin_query_resolution():
     
     # Verify it opened the dialog for pkg_1 (1.7.8) and NOT pkg_2 (1.7.9)
     panel._open_package_config_dialog.assert_called_once_with(env, pkg_1)
+
+
+def test_download_wheels_command():
+    from core.manager_base import Environment, Package
+    from managers.pip_manager import PipManager
+    from unittest.mock import MagicMock
+
+    cfg_mgr = MagicMock()
+    cfg_mgr.config.pip_settings = {"source_mode": "custom", "index_url": "https://pypi.tuna.tsinghua.edu.cn/simple"}
+    cfg_mgr.get_proxy_settings.return_value = {}
+
+    pip_mgr = PipManager(cfg_mgr)
+    env = Environment(name="test_env", path="C:\\test_venv", type="venv")
+    pkg1 = Package(name="numpy", version="1.21.0", has_update=True, latest_version="1.26.0")
+    pkg2 = Package(name="requests", version="2.25.0", has_update=True, latest_version="2.31.0")
+
+    worker = pip_mgr.download_updated_wheels(env, [pkg1, pkg2], "C:\\downloads")
+    assert worker.pkg_specs == ["numpy==1.26.0", "requests==2.31.0"]
+    assert worker.dest_dir == "C:\\downloads"
+    assert worker.source_args == ["--index-url", "https://pypi.tuna.tsinghua.edu.cn/simple"]
+
+
+def test_build_python_runtime_update_command_skip_winget(monkeypatch):
+    import os
+    from core.runtime_update import build_python_runtime_update_command
+
+    monkeypatch.setattr("os.name", "nt")
+    monkeypatch.setattr("shutil.which", lambda cmd: "C:\\Windows\\py.exe" if cmd == "py" else "C:\\Windows\\winget.exe")
+    monkeypatch.setattr("core.runtime_update.resolve_venv_root", lambda path: "C:\\my_venv")
+    monkeypatch.setattr("core.runtime_update._get_latest_local_python_info", lambda cycle: ("3.14.6", "C:\\Python314\\python.exe", ""))
+
+    cmds, err = build_python_runtime_update_command("venv", "C:\\my_venv", "3.14", target_version="3.14.6")
+    assert err == ""
+    # Should skip winget and contain only 1 command using local_sys_py
+    assert len(cmds) == 1
+    assert cmds[0] == ["C:\\Python314\\python.exe", "-m", "venv", "--upgrade", "C:\\my_venv"]
+
+
+def test_export_whl_urls():
+    from core.manager_base import Environment, Package
+    from managers.pip_manager import PipManager
+    from unittest.mock import MagicMock
+
+    cfg_mgr = MagicMock()
+    cfg_mgr.config.pip_settings = {"source_mode": "official"}
+    cfg_mgr.get_proxy_settings.return_value = {}
+
+    pip_mgr = PipManager(cfg_mgr)
+    env = Environment(name="test_env", path="C:\\test_venv", type="venv")
+    pkg1 = Package(name="numpy", version="1.21.0", has_update=True, latest_version="1.26.0")
+
+    worker = pip_mgr.export_updated_wheels_urls(env, [pkg1], "C:\\test_urls.txt")
+    assert worker.output_file == "C:\\test_urls.txt"
+    assert len(worker.packages) == 1
+    assert worker.packages[0].name == "numpy"
+
+
+
+
+def test_package_card_action_target_by_env_type(monkeypatch):
+    from core.manager_base import Environment, Package
+    from ui.widgets.package_card import PackageCard
+    from PySide6.QtWidgets import QApplication
+    import sys
+
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    # 1. NPM Global Environment
+    npm_env = Environment(name="Global", path="global", type="global")
+    npm_pkg = Package(name="@google/gemini-cli", version="0.35.3")
+    npm_card = PackageCard(npm_pkg, env=npm_env)
+    assert npm_card._action_target() == "@google/gemini-cli"
+
+    # 2. Pip Virtual Environment
+    venv_env = Environment(name="venv", path="C:\\test_venv", type="venv")
+    venv_pkg = Package(name="requests", version="2.31.0")
+    venv_card = PackageCard(venv_pkg, env=venv_env)
+    assert venv_card._action_target() == "requests"
+
+    # 3. Pip System Environment with user location
+    sys_env = Environment(name="System", path="C:\\Python312", type="system")
+    sys_pkg = Package(name="pytest", version="8.0.0", metadata={"location": "user"})
+    sys_card = PackageCard(sys_pkg, env=sys_env)
+    assert sys_card._action_target() == "pytest:user"
+
+    # 4. WinGet Environment
+    winget_env = Environment(name="WinGet", path="winget", type="winget")
+    winget_pkg = Package(name="Git", version="2.44.0", metadata={"target_id": "Git.Git", "location": "system"})
+    winget_card = PackageCard(winget_pkg, env=winget_env)
+    assert winget_card._action_target() == "Git.Git:system:2.44.0"
+
+
+def test_npm_panel_config_package_resolution():
+    from core.manager_base import Environment, Package
+    from ui.panels.npm_panel import NpmPanel
+    from unittest.mock import MagicMock
+    from PySide6.QtWidgets import QApplication
+    import sys
+
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    cfg_mgr = MagicMock()
+    cfg_mgr.config.npm_environments = [{"path": "global", "name": "Global", "type": "global"}]
+    cfg_mgr.config.npm_apps = {}
+    cfg_mgr.get_proxy_settings.return_value = {}
+
+    panel = NpmPanel.__new__(NpmPanel)
+    panel.config_mgr = cfg_mgr
+    panel.npm_mgr = MagicMock()
+    
+    pkg = Package(
+        name="@google/gemini-cli",
+        version="0.35.3",
+        metadata={"channel_versions": {"latest": "0.35.3"}, "channels_available": ["latest"]}
+    )
+    env = Environment(name="Global", path="global", type="global", packages=[pkg])
+    panel.npm_mgr.environments = [env]
+    panel._open_config_package_dialog = MagicMock()
+
+    # Call with clean name
+    panel._config_package("@google/gemini-cli", "global")
+    panel._open_config_package_dialog.assert_called_with(env, pkg, {"latest": "0.35.3"})
+
+    # Call with colon/version target suffix (defensive test)
+    panel._open_config_package_dialog.reset_mock()
+    panel._config_package("@google/gemini-cli::0.35.3", "global")
+    panel._open_config_package_dialog.assert_called_with(env, pkg, {"latest": "0.35.3"})
+
+
+def test_npm_dist_tags_worker_fetch_http(monkeypatch):
+    from ui.panels.npm_panel import NpmDistTagsWorker
+    from unittest.mock import MagicMock
+    import json
+
+    worker = NpmDistTagsWorker("@google/gemini-cli", registry_url="https://registry.npmjs.org")
+
+    class MockResponse:
+        status = 200
+        def __init__(self, data):
+            self._data = data
+        def read(self):
+            return json.dumps(self._data).encode("utf-8")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    mock_data = {
+        "latest": "0.64.0",
+        "nightly": "0.66.0-nightly.20261020",
+        "preview": "0.65.0-preview.0"
+    }
+
+    class MockOpener:
+        def open(self, req, timeout=5):
+            # Verify scoped package is encoded
+            assert "@google%2Fgemini-cli" in req.full_url
+            return MockResponse(mock_data)
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: MockOpener())
+
+    res = worker._fetch_via_http()
+    assert res == mock_data
+
+
+def test_runtime_update_worker_winget_retry_and_failure(monkeypatch=None):
+    import shutil
+    from unittest.mock import patch
+    from core.manager_base import Environment
+    from managers.pip_manager import RuntimeUpdateWorker
+    from unittest.mock import MagicMock
+
+    with patch("shutil.which", return_value="C:\\Windows\\winget.exe"):
+        env = Environment(name="Python315", path="C:\\Python315", type="system")
+        env.runtime_version = "3.15.0"
+        env.runtime_latest_version = "3.15.1"
+        env.runtime_cycle = "3.15"
+
+        worker = RuntimeUpdateWorker(env)
+        assert worker._is_winget_cmd(["winget", "upgrade", "--id", "Python.Python.3.15"])
+        assert worker._is_winget_cmd(["winget.exe", "install", "--id", "Python.Python.3.15"])
+        assert not worker._is_winget_cmd(["python", "-m", "venv"])
+
+        # Test failure reason parsing
+        mock_res_no_installed = MagicMock()
+        mock_res_no_installed.stdout = "No installed package found matching input criteria."
+        mock_res_no_installed.stderr = ""
+        reason = worker._parse_winget_failure_reason(mock_res_no_installed)
+        assert "No installed package found" in reason
+
+        mock_res_no_pkg = MagicMock()
+        mock_res_no_pkg.stdout = "No package found matching input criteria."
+        mock_res_no_pkg.stderr = ""
+        reason2 = worker._parse_winget_failure_reason(mock_res_no_pkg)
+        assert "Package not found" in reason2
+
+        # Test automatic retry with winget install
+        call_log = []
+        def fake_run_cmd(cmd, capture_output=True):
+            call_log.append(cmd)
+            mock_result = MagicMock()
+            if "upgrade" in cmd:
+                worker.success = False
+                mock_result.stdout = "No installed package found matching input criteria."
+                mock_result.stderr = ""
+                mock_result.returncode = 1
+            elif "install" in cmd:
+                worker.success = True
+                mock_result.stdout = "Successfully installed"
+                mock_result.stderr = ""
+                mock_result.returncode = 0
+            return mock_result
+
+        worker._run_command = fake_run_cmd
+        worker.run()
+        assert worker.success is True
+        assert len(call_log) == 2
+        assert "upgrade" in call_log[0]
+        assert "install" in call_log[1]
+
+
+def test_runtime_update_worker_fallback_when_both_fail(monkeypatch=None):
+    from unittest.mock import patch, MagicMock
+    from core.manager_base import Environment
+    from managers.pip_manager import RuntimeUpdateWorker
+
+    with patch("shutil.which", return_value="C:\\Windows\\winget.exe"):
+        env = Environment(name="Python315", path="C:\\Python315", type="system")
+        env.runtime_version = "3.15.0"
+        env.runtime_latest_version = "3.15.1"
+        env.runtime_cycle = "3.15"
+
+        worker = RuntimeUpdateWorker(env)
+
+        def fake_run_cmd_all_fail(cmd, capture_output=True):
+            worker.success = False
+            mock_result = MagicMock()
+            mock_result.stdout = "No package found matching input criteria."
+            mock_result.stderr = ""
+            mock_result.returncode = 1
+            return mock_result
+
+        worker._run_command = fake_run_cmd_all_fail
+        worker.run()
+        assert worker.success is False
+        assert worker.winget_failed is True
+        assert "winget update failed" in worker.result_message
+
+
+def test_npm_runtime_update_worker_retry():
+    from unittest.mock import patch, MagicMock
+    from core.manager_base import Environment
+    from managers.npm_manager import NpmRuntimeUpdateWorker
+
+    with patch("shutil.which", return_value="C:\\Windows\\winget.exe"):
+        env = Environment(name="global", path="global", type="global")
+        env.runtime_version = "20.10.0"
+        env.runtime_latest_version = "20.11.0"
+        env.runtime_cycle = "20"
+
+        worker = NpmRuntimeUpdateWorker(env)
+        call_log = []
+        def fake_run(cmd, capture_output=True):
+            call_log.append(cmd)
+            mock_res = MagicMock()
+            if "upgrade" in cmd:
+                worker.success = False
+                mock_res.stdout = "No installed package found matching input criteria."
+                mock_res.stderr = ""
+                mock_res.returncode = 1
+            else:
+                worker.success = True
+                mock_res.stdout = "Success"
+                mock_res.stderr = ""
+                mock_res.returncode = 0
+            return mock_res
+
+        worker._run_command = fake_run
+        worker.run()
+        assert worker.success is True
+        assert len(call_log) == 2
+        assert "upgrade" in call_log[0]
+        assert "install" in call_log[1]
+
+
+def test_add_package_dialog_item_selection():
+    import sys
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from ui.widgets.add_package_dialog import AddPackageDialog
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    dlg = AddPackageDialog("npm")
+    dlg.show()
+
+    results = [
+        {"name": "express", "version": "4.18.2", "description": "Fast web framework"},
+        {"name": "express-validator", "version": "7.0.0", "description": "Validation middleware"},
+        {"name": "express-session", "version": "1.17.3", "description": "Session middleware"}
+    ]
+
+    dlg._on_search_results(dlg._search_seq, results)
+    app.processEvents()
+
+    assert dlg.list_widget.count() == 3
+    assert dlg.list_widget.itemWidget(dlg.list_widget.item(0)) is None
+
+    # 1. Click item 1
+    item1 = dlg.list_widget.item(1)
+    rect1 = dlg.list_widget.visualItemRect(item1)
+    QTest.mouseClick(dlg.list_widget.viewport(), Qt.LeftButton, Qt.NoModifier, rect1.center())
+    app.processEvents()
+    assert dlg.search_input.text() == "express-validator"
+    assert dlg.proceed_btn_1.isEnabled()
+
+    # 2. Re-clicking item should refresh search_input
+    dlg.search_input.setText("changed")
+    QTest.mouseClick(dlg.list_widget.viewport(), Qt.LeftButton, Qt.NoModifier, rect1.center())
+    app.processEvents()
+    assert dlg.search_input.text() == "express-validator"
+
+    # 3. Clicking item should cancel active search timer
+    dlg._search_timer.start(1000)
+    item0 = dlg.list_widget.item(0)
+    rect0 = dlg.list_widget.visualItemRect(item0)
+    QTest.mouseClick(dlg.list_widget.viewport(), Qt.LeftButton, Qt.NoModifier, rect0.center())
+    app.processEvents()
+    assert not dlg._search_timer.isActive()
+    assert dlg.search_input.text() == "express"
+
+    # 4. Double click should advance to page_config
+    with patch.object(dlg, "_start_search_worker"), patch("ui.widgets.add_package_dialog.NpmChannelsWorker.start"):
+        item2 = dlg.list_widget.item(2)
+        rect2 = dlg.list_widget.visualItemRect(item2)
+        QTest.mouseClick(dlg.list_widget.viewport(), Qt.LeftButton, Qt.NoModifier, rect2.center())
+        QTest.mouseDClick(dlg.list_widget.viewport(), Qt.LeftButton, Qt.NoModifier, rect2.center())
+        app.processEvents()
+
+    assert dlg.stack.currentWidget() == dlg.page_config
+    assert dlg._final_pkg_name == "express-session"
+
+    dlg._cleanup_workers()
+    dlg.close()
+
+
+

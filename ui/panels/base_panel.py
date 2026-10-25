@@ -76,13 +76,21 @@ class BasePanel(QWidget):
         self.console = ConsolePanel(self.right_splitter, self.config_mgr)
         self.right_splitter.addWidget(self.console)
 
+        # Middle: Adaptive Task Monitor Panel (hidden by default)
+        from ui.widgets.task_monitor_widget import TaskMonitorWidget
+        self.task_monitor = TaskMonitorWidget(self.right_splitter)
+        self.right_splitter.addWidget(self.task_monitor)
+        self.task_monitor.hide()
+        self.task_monitor.task_started.connect(self._ensure_task_monitor_visible)
+
         mode = getattr(self.config_mgr.config, "console_mode", "real_terminal")
         if mode == "real_terminal":
             from ui.widgets.terminal_panel import RealTerminalPanel
             self.terminal = RealTerminalPanel(self.right_splitter, config_mgr=self.config_mgr)
             self.right_splitter.addWidget(self.terminal)
             self.right_splitter.setStretchFactor(0, 1)
-            self.right_splitter.setStretchFactor(1, 2)
+            self.right_splitter.setStretchFactor(1, 0)  # task_monitor
+            self.right_splitter.setStretchFactor(2, 2)  # terminal
         else:
             self.terminal = self.console
             
@@ -95,6 +103,20 @@ class BasePanel(QWidget):
         self.splitter.setStretchFactor(1, self.STRETCH_RIGHT)
 
         root_layout.addWidget(self.splitter)
+
+    def _ensure_task_monitor_visible(self):
+        sizes = self.right_splitter.sizes()
+        if sum(sizes) == 0:
+            return
+        # If task_monitor is hidden or too small, allocate 68px for it
+        if len(sizes) == 3 and sizes[1] < 68:
+            needed = 68 - sizes[1]
+            if sizes[2] > needed:
+                sizes[2] -= needed
+            elif sizes[0] > needed:
+                sizes[0] -= needed
+            sizes[1] = 68
+            self.right_splitter.setSizes(sizes)
 
     def _log(self, msg: str, tag: str = "stdout"):
         self.console.log(msg, tag)
@@ -179,17 +201,19 @@ class BasePanel(QWidget):
         self.tb_layout.addWidget(self.refresh_btn)
 
         # Actions
-        batch_btn = QPushButton("⇧ Update")
-        batch_btn.setObjectName("ActionBtnBatchUpdate")
-        batch_btn.clicked.connect(batch_update_callback)
-        batch_btn.setToolTip("Update all selected packages")
-        self.tb_layout.addWidget(batch_btn)
+        self.batch_update_btn = QPushButton("⇧ Update")
+        self.batch_update_btn.setObjectName("ActionBtnBatchUpdate")
+        self.batch_update_btn.clicked.connect(batch_update_callback)
+        self.batch_update_btn.setToolTip("Update all selected packages")
+        self.tb_layout.addWidget(self.batch_update_btn)
+        self.batch_btn = self.batch_update_btn
 
-        batch_rm_btn = QPushButton("- Remove")
-        batch_rm_btn.setObjectName("ActionBtnBatchRemove")
-        batch_rm_btn.clicked.connect(batch_remove_callback)
-        batch_rm_btn.setToolTip("Remove all selected packages")
-        self.tb_layout.addWidget(batch_rm_btn)
+        self.batch_remove_btn = QPushButton("- Remove")
+        self.batch_remove_btn.setObjectName("ActionBtnBatchRemove")
+        self.batch_remove_btn.clicked.connect(batch_remove_callback)
+        self.batch_remove_btn.setToolTip("Remove all selected packages")
+        self.tb_layout.addWidget(self.batch_remove_btn)
+        self.batch_rm_btn = self.batch_remove_btn
 
         if extra_widgets_end:
             for w in extra_widgets_end:
