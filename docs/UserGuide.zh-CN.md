@@ -26,7 +26,7 @@
    - 3.1 [虚拟环境一键升级 (Venv Upgrade)](#31-虚拟环境一键升级-venv-upgrade)
    - 3.2 [用户目录与系统环境双轨隔离 (User Site-Packages)](#32-用户目录与系统环境双轨隔离-user-site-packages)
    - 3.3 [依赖约束智能拦截与安全升级](#33-依赖约束智能拦截与安全升级-constraint-aware-updates)
-   - 3.4 [源码宿主运行环境自保护 (Self-Hosting Guard)](#34-源码宿主运行环境自保护-self-hosting-guard)
+   - 3.4 [源码宿主环境退出后更新](#34-源码宿主环境退出后更新)
    - 3.5 [Python Wheel 批量离线下载与 URL 导出](#35-python-wheel-批量离线下载与-url-导出)
 4. [Node.js (npm/pnpm) 现代包管理](#4-nodejs-npmpnpm-现代包管理)
    - 4.1 [pnpm 现代化后端接入与全局包混合纳管](#41-pnpm-现代化后端接入与全局包混合纳管)
@@ -80,6 +80,7 @@ OmniPack 的主界面经过精心设计，分为四个核心交互区域。
   - **环境与目录静默同步 (Active Sync)**：终端与左侧的环境状态实现了深度联动。每当您切换或激活左侧的环境卡片时，主程序会静默且无感地发送 `cd` 改变目录或调用激活 `venv` 的指令，实现“界面点到哪，终端跟到哪”的顺畅同步。
   - **操作容器化与 UI 快刷**：在 PTY 终端模式下，面板按钮触发的“更新”、“安装”或“卸载”均会直接转化为 CLI 命令写进终端窗口中运行。命令末尾自动追加一个唯一的 UUID Marker（标记）。主程序后台捕捉该 Marker 以判定命令执行完毕，并立刻对环境进行**增量快速刷新 (Fast Refresh)**，大大减少了界面的重绘卡顿。
   - **键盘高级组合**：完美拦截 Tab 键命令补全、上下方向键回溯历史、`Ctrl+C` 强行中断子任务，以及 `Ctrl+V` 系统剪贴板文字粘贴。
+  - **Shell 自动选择与清理**：Windows 默认优先选择 PowerShell 7，其次 Windows PowerShell，最后回退到 `cmd.exe`；macOS/Linux 使用 `$SHELL`，不可用时回退到 `/bin/sh`。关闭程序时会终止终端 Shell 及其子进程，并读取进程退出前的剩余输出。
 - **只读模拟控制台 (Simulated Console)**：
   - 如果您在设置中将模式切换为只读模拟控制台，它将作为安全保底存在，被动地以富文本日志形式展示命令的 `stdout` 与 `stderr`，且提供基于正则表达式的 ANSI 字符剔除过滤。
   - 右键支持“清空控制台”、“复制选区”以及“打开日志文件所在目录”等通用功能。
@@ -202,10 +203,13 @@ OmniPack 内置了**目录监听引擎 (File System Watcher)**，无需任何配
 
 ![版本限制可视化](./resources/VersionLimits.png)
 
-### 3.4 源码宿主运行环境自保护 (Self-Hosting Guard)
-在以源码方式开发、调试或运行 OmniPack 时，主程序进程本身正由宿主 Python 虚拟环境驱动，其解释器与核心依赖（如 `PySide6`、`pywinpty`）会被 Windows 操作系统进行强行文件锁死（File Lock）。
-- **宿主卡片标识**：OmniPack 通过 `is_self_hosting_env` 精确比对当前进程的 `sys.prefix` 与 `sys.executable`，并在该环境卡片上展示蓝色的 **`[当前宿主]`** 徽章。
-- **文件锁崩溃拦截**：当您尝试在宿主环境中卸载、升级当前正在使用的 GUI 库或升级主解释器时，系统会自动拦截并弹出严谨的风险提示，警告可能诱发的 `WinError 32 / WinError 5` 进程死锁风险，并给出退出后执行外部升级脚本的安全建议。在打包后的独立客户端（Frozen）下，该防护机制会自动安全旁路。
+### 3.4 源码宿主环境退出后更新
+源码运行时，OmniPack 会识别正在托管自身的 Python 环境，并在环境卡片上显示 **`[当前宿主]`** 徽章。更新该环境中的包或 Python 运行时时，程序会先请求确认，再启动系统自带的更新器并退出；更新器会等待 OmniPack 完全关闭后执行更新，成功后重新启动程序。Windows 使用 PowerShell，macOS/Linux 使用 `/bin/sh`，更新过程不需要加载 OmniPack 的第三方依赖。其他可能覆盖或删除正在使用文件的操作仍会提示风险。
+
+打包后的独立客户端不会将自身标记为源码宿主环境。
+
+### Python 包预发布版本更新
+双击 Python 包打开配置，可按包启用 **Allow pre-release versions when updating**。启用后该包的更新命令会使用 pip 的 `--pre` 选项；未启用的包仍按稳定版本规则更新。
 
 ### 3.5 Python Wheel 批量离线下载与 URL 导出
 针对离线部署、内网环境构建或网络分发场景，OmniPack 提供了深度的 Wheel 二进制包处理能力：
@@ -329,7 +333,7 @@ OmniPack 将 NPM 的 `Dist-Tags` 机制进行了 GUI 封装。
     *   **实时诊断状态**：在设置页面内建 Diagnostics 控制台，可实时探知 winget 引擎是否可用、系统物理绝对路径、运行版本以及已启用的注册表源数量与可能上报的源配置错误。
 6.  **Terminal (终端与控制台配置)**：
     *   **控制台模式 (Console Mode)**：支持用户在线自由切换控制台模式。可选 `Simulated Console`（经典的只读日志流模式，安全保底）与 `Real Terminal`（PTY 交互终端模式，默认启用）。
-    *   **默认 Shell 选择**：支持配置内置伪终端默认调起的 Shell 程序（内置 `cmd.exe`、`powershell.exe`、`pwsh.exe`，并支持自定义特定外部 Shell 绝对路径）。
+    *   **默认 Shell 选择**：Windows 默认按 `pwsh.exe`、`powershell.exe`、`cmd.exe` 顺序自动探测；macOS/Linux 默认使用 `$SHELL`，不可用时回退到 `/bin/sh`。也可选择支持的平台 Shell 或指定自定义可执行文件路径。
 
 ---
 
@@ -384,6 +388,9 @@ A: 完全可以！因为它是一个完整、真实的系统 Shell 伪终端（P
 
 **Q: 我在设置中修改了终端默认 Shell，为什么没有立即变化？**
 A: 终端的 Shell 调起以及模式的切换（模拟/真实终端）由于涉及到底层 PTY 进程与线程的销毁与重新实例化，因此需要您**重新启动 OmniPack** 才会正式生效。
+
+**Q: 更新标记为 `[当前宿主]` 的 Python 环境时，为什么 OmniPack 会退出？**
+A: 宿主环境正在运行 OmniPack。为避免运行中的 Python 文件被覆盖，程序会先退出，再由独立更新器执行选定的包或 Python 运行时更新；成功后自动重新启动 OmniPack。
 
 **Q: 为什么 OmniPack 能够以管理员身份卸载用户级（User Scope）的 WinGet 应用？**
 A: WinGet 官方出于安全策略在提权环境下直接执行 `winget uninstall` 会报错拦截。OmniPack 创新性地引入了“双层保障”：优先通过注册表深度解析官方原生卸载器（ARP Uninstaller）进行彻底卸载；若无注册表项，则使用 Windows 令牌降权机制（De-elevation）以标准用户身份拉起 WinGet 执行卸载，既保证了干净无残留，又消除了拦截报错。

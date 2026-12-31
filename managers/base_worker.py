@@ -214,11 +214,30 @@ class BaseCmdWorker(QThread):
             elapsed = now - start_time
             if timeout is not None and elapsed > timeout:
                 self._log(f"Subprocess timed out after {timeout} seconds. Terminating...", "error")
-                process.terminate()
                 try:
-                    process.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                            capture_output=True,
+                            timeout=5,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                        )
+                    else:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        process.terminate()
+                        process.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
                 returncode = -9
                 break
 

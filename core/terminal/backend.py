@@ -98,6 +98,16 @@ if os.name == "nt":
 
         def close(self):
             if self._process:
+                # Kill the whole process tree so child commands do not linger.
+                try:
+                    import subprocess
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(self._process.pid)],
+                        capture_output=True, timeout=5,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except Exception:
+                    pass
                 try:
                     self._process.close()
                 except Exception:
@@ -121,11 +131,13 @@ else:
         def __init__(self):
             self._pid: int | None = None
             self._fd: int | None = None
+            self._exited = False
 
         def spawn(self, cmd=None, cwd=None, env=None):
             shell = cmd or os.environ.get("SHELL", "/bin/bash")
             cwd = cwd or os.path.expanduser("~")
 
+            self._exited = False
             self._pid, self._fd = pty.fork()
 
             if self._pid == 0:                     # child process
@@ -168,10 +180,16 @@ else:
         def is_alive(self) -> bool:
             if self._pid is None:
                 return False
+            if self._exited:
+                return False
             try:
                 pid, _ = os.waitpid(self._pid, os.WNOHANG)
-                return pid == 0
+                if pid == self._pid:
+                    self._exited = True
+                    return False
+                return True
             except ChildProcessError:
+                self._exited = True
                 return False
 
         def close(self):
@@ -183,7 +201,10 @@ else:
                 self._fd = None
             if self._pid is not None:
                 try:
-                    os.kill(self._pid, signal.SIGHUP)
+                    try:
+                        os.killpg(os.getpgid(self._pid), signal.SIGHUP)
+                    except Exception:
+                        os.kill(self._pid, signal.SIGHUP)
                     os.waitpid(self._pid, 0)
                 except Exception:
                     pass

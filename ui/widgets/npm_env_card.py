@@ -178,10 +178,10 @@ class NpmEnvCard(BaseEnvCard):
                 from PySide6.QtWidgets import QMenu
                 menu = QMenu(self.runtime_up_btn)
                 
-                action_update_only = menu.addAction("仅升级版本 (Update version only)")
+                action_update_only = menu.addAction("Update Version Only")
                 action_update_only.triggered.connect(lambda: self.runtime_update_requested.emit(self.env.path))
                 
-                action_update_rebuild = menu.addAction("升级版本 + 重建 (Update version + npm rebuild)")
+                action_update_rebuild = menu.addAction("Update Version + npm Rebuild")
                 action_update_rebuild.triggered.connect(lambda: self.runtime_update_with_rebuild_requested.emit(self.env.path))
                 
                 self.runtime_up_btn.setMenu(menu)

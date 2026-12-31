@@ -33,6 +33,20 @@ def _winget_settings_snapshot(config_mgr) -> dict:
         "winget_path": str(settings.get("winget_path", "") or "").strip(),
     }
 
+
+def _is_installed_uwp_package(pkg_id: str, installed_uwp_families: set[str]) -> bool:
+    normalized_id = str(pkg_id or "").strip().lower()
+    if normalized_id.startswith("msix\\") or normalized_id in {
+        "microsoft.appinstaller",
+        "microsoft.desktopappinstaller",
+    }:
+        return True
+    return bool(normalized_id) and any(
+        family == normalized_id or family.startswith(f"{normalized_id}_")
+        for family in installed_uwp_families
+    )
+
+
 class WingetScanWorker(BaseCmdWorker):
     env_scanned = Signal(Environment)
     step_changed = Signal(int, str, int)  # step_idx, step_name, total_steps
@@ -253,6 +267,7 @@ class WingetScanWorker(BaseCmdWorker):
                 # An update exists if 'available' is set in the full list
                 has_update = bool(available_version)
                 latest_version = available_version
+                update_source = ""
                 
                 # A pin is considered blocking if an update exists in the full list 
                 # but it's NOT in the 'visible_updates' list.
@@ -262,6 +277,7 @@ class WingetScanWorker(BaseCmdWorker):
                 if key in visible_update_map:
                     visible_row = visible_update_map[key]
                     latest_version = str(visible_row.get("available", "")).strip() or latest_version
+                    update_source = str(visible_row.get("source", "")).strip()
                     has_update = True
 
                 newer_than_server = False
@@ -317,8 +333,8 @@ class WingetScanWorker(BaseCmdWorker):
 
                 location = "system"
                 
-                # Check if UWP / MSIX
-                is_uwp = pkg_id.upper().startswith("MSIX\\") or pkg_id.lower() == "microsoft.appinstaller"
+                # WinGet reports some installed MSIX apps with their manifest ID instead of an MSIX-prefixed local ID.
+                is_uwp = _is_installed_uwp_package(pkg_id, installed_uwp_families)
                 if is_uwp:
                     badges.append({"text": "[MSIX]", "tooltip": "Modern App Package (MSIX/Appx)"})
                     
@@ -383,9 +399,10 @@ class WingetScanWorker(BaseCmdWorker):
                 non_removable = False
                 pkg_id_lower = pkg_id.lower()
                 if is_uwp:
-                    parts = pkg_id_lower[5:].split("_")
-                    clean_id = parts[0] if parts else pkg_id_lower[5:]
-                    family_lower = pkg_id_lower[5:]
+                    uwp_id = pkg_id_lower[5:] if pkg_id_lower.startswith("msix\\") else pkg_id_lower
+                    parts = uwp_id.split("_")
+                    clean_id = parts[0] if parts else uwp_id
+                    family_lower = uwp_id
                     
                     if (clean_id in non_rem_sets or 
                         family_lower in installed_uwp_non_removable or 
@@ -408,6 +425,7 @@ class WingetScanWorker(BaseCmdWorker):
                     "installed_scope": location,
                     "location": location,
                     "source": source_name,
+                    "update_source": update_source,
                     "display_name": f"{prefix_html} {pkg_name or pkg_id}",
                     "search_text": " ".join(part for part in [prefix_code, pkg_id, source_name, current_version, latest_version] if part),
                     "badges": badges,
@@ -651,7 +669,7 @@ class WingetBatchUpdateWorker(BaseCmdWorker):
 
 
 class WingetPinStateWorker(BaseCmdWorker):
-    pin_state_ready = Signal(str, bool)  # package_id, is_pinned
+    pin_state_ready = Signal(str, bool, bool)  # package_id, is_pinned, success
 
     def __init__(self, package_id: str, proxy_settings=None, winget_path: str = ""):
         super().__init__()
@@ -672,11 +690,14 @@ class WingetPinStateWorker(BaseCmdWorker):
             rows = parse_winget_table(result.stdout, mode="pin")
             is_pinned = bool(rows)
             self.success = result.returncode == 0
+            if not self.success:
+                error = (result.stderr or result.stdout or "").strip()
+                self._log(f"Failed to query WinGet pin state: {error or f'exit code {result.returncode}'}", "error")
         except Exception as exc:
             self.success = False
             self._log(f"Failed to query winget pin state: {exc}", "error")
         finally:
-            self.pin_state_ready.emit(self.package_id, is_pinned)
+            self.pin_state_ready.emit(self.package_id, is_pinned, self.success)
             self._flush_logs()
 
 
@@ -688,7 +709,7 @@ class WingetManager(PackageManager):
     remove_done = Signal(str, str, bool)          # env_path, package_id, success
     install_done = Signal(str, str, bool)         # env_path, package_ref, success
     pin_done = Signal(str, str, bool, bool)       # env_path, package_id, success, enabled
-    pin_state_ready = Signal(str, str, bool)      # env_path, package_id, is_pinned
+    pin_state_ready = Signal(str, str, bool, bool)  # env_path, package_id, is_pinned, success
     scan_step_changed = Signal(Environment, int, str, int)  # env, step_idx, step_name, total_steps
 
     def __init__(self, config_mgr):
@@ -741,6 +762,11 @@ class WingetManager(PackageManager):
         inst_scope = str(package_spec.get("installed_scope", "")).strip().lower()
         spec_scope = str(package_spec.get("scope", "")).strip().lower()
         
+        if inst_scope == "system_and_user" or spec_scope == "system_and_user":
+            # A package registered in both scopes can only be updated safely once
+            # per scope. Prefer the user registration for the default update path.
+            return "user"
+
         # 1. If explicitly requesting system/machine scope
         if inst_scope in {"system", "machine"} or spec_scope in {"system", "machine"}:
             return "machine"
@@ -1014,7 +1040,11 @@ class WingetManager(PackageManager):
         worker = WingetPinStateWorker(package_id, proxy_settings=self._proxy_settings(), winget_path=self._current_settings().get("winget_path", ""))
         worker.log_msg.connect(self.log_msg)
         worker.log_batch.connect(self.log_batch)
-        worker.pin_state_ready.connect(lambda pkg_id, is_pinned: self.pin_state_ready.emit(env.path, pkg_id, is_pinned))
+        worker.pin_state_ready.connect(
+            lambda pkg_id, is_pinned, success: self.pin_state_ready.emit(
+                env.path, pkg_id, is_pinned, success
+            )
+        )
         self._active_workers.append(worker)
         worker.finished.connect(lambda: self._active_workers.remove(worker) if worker in self._active_workers else None)
         worker.start()
@@ -1172,14 +1202,18 @@ class WingetConcurrentDownloadWorker(QThread):
         try:
             proc = subprocess.run(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=300,
                 creationflags=creationflags,
                 encoding="utf-8",
                 errors="replace",
+                timeout=300,
             )
-            if proc.returncode == 0:
+            returncode = proc.returncode
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            if returncode == 0:
                 manifest_path = find_winget_manifest_file(target_dir, pkg_id)
                 return {
                     "success": True,
@@ -1187,7 +1221,7 @@ class WingetConcurrentDownloadWorker(QThread):
                     "error": "",
                 }
             else:
-                stderr_text = proc.stderr.strip() if proc.stderr else proc.stdout.strip()
+                stderr_text = stderr.strip() if stderr else stdout.strip()
                 manifest_path = find_winget_manifest_file(target_dir, pkg_id)
                 if manifest_path:
                     return {
@@ -1198,7 +1232,7 @@ class WingetConcurrentDownloadWorker(QThread):
                 return {
                     "success": False,
                     "manifest_path": "",
-                    "error": stderr_text or f"Returncode {proc.returncode}",
+                    "error": stderr_text or f"Returncode {returncode}",
                 }
         except subprocess.TimeoutExpired:
             return {

@@ -872,9 +872,14 @@ class SettingsDialog(QDialog):
         shell_row = QHBoxLayout()
         shell_row.addWidget(QLabel("Shell:"))
         self.terminal_shell_combo = QComboBox()
-        self.terminal_shell_combo.addItem("cmd.exe", "cmd")
-        self.terminal_shell_combo.addItem("powershell.exe", "powershell")
-        self.terminal_shell_combo.addItem("pwsh.exe (PowerShell 7)", "pwsh")
+        import os as _os
+        if _os.name == "nt":
+            self.terminal_shell_combo.addItem("cmd.exe", "cmd")
+            self.terminal_shell_combo.addItem("powershell.exe", "powershell")
+            self.terminal_shell_combo.addItem("pwsh.exe (PowerShell 7)", "pwsh")
+        else:
+            self.terminal_shell_combo.addItem("Auto ($SHELL, fallback /bin/sh)", "auto")
+            self.terminal_shell_combo.addItem("pwsh (PowerShell 7)", "pwsh")
         self.terminal_shell_combo.addItem("Custom…", "custom")
         self.terminal_shell_combo.currentIndexChanged.connect(self._on_terminal_shell_changed)
         shell_row.addWidget(self.terminal_shell_combo, 1)
@@ -899,7 +904,7 @@ class SettingsDialog(QDialog):
 
     def _load_terminal_settings(self):
         settings = getattr(self.config_mgr.config, "terminal_settings", {}) or {}
-        shell = str(settings.get("shell", "cmd")).strip()
+        shell = str(settings.get("shell", "")).strip()
         custom_path = str(settings.get("custom_path", "")).strip()
         mode = getattr(self.config_mgr.config, "console_mode", "real_terminal")
 
@@ -912,7 +917,10 @@ class SettingsDialog(QDialog):
         # Shell
         self.terminal_shell_combo.blockSignals(True)
         idx = self.terminal_shell_combo.findData(shell)
-        self.terminal_shell_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        if idx < 0:
+            shell = str(self.terminal_shell_combo.itemData(0))
+            idx = 0
+        self.terminal_shell_combo.setCurrentIndex(idx)
         self.terminal_shell_combo.blockSignals(False)
 
         self.terminal_custom_path.setText(custom_path)
@@ -922,7 +930,7 @@ class SettingsDialog(QDialog):
         # Terminal settings dict
         existing_ts = getattr(self.config_mgr.config, "terminal_settings", {}) or {}
         new_ts = {
-            "shell": str(self.terminal_shell_combo.currentData() or "cmd"),
+            "shell": str(self.terminal_shell_combo.currentData() or self.terminal_shell_combo.itemData(0)),
             "custom_path": self.terminal_custom_path.text().strip(),
         }
         # Console mode
@@ -2163,6 +2171,7 @@ class SettingsDialog(QDialog):
             self.pnpm_version_label.setText(msg)
 
         self._pnpm_version_worker.version_ready.connect(on_pnpm_version_ready)
+        self._pnpm_version_worker.finished.connect(self._pnpm_version_worker.deleteLater)
         self._pnpm_version_worker.start()
 
     def _update_pnpm_engine(self):
@@ -2251,6 +2260,7 @@ class SettingsDialog(QDialog):
             self._check_pnpm_version()
 
         self._pnpm_update_worker.result_ready.connect(_on_done)
+        self._pnpm_update_worker.finished.connect(self._pnpm_update_worker.deleteLater)
         self._pnpm_update_worker.start()
 
     def _install_pnpm_manually(self):

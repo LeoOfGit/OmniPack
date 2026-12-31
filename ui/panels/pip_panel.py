@@ -4,8 +4,17 @@ Extracted from OmniPack.pyw to keep the main window thin.
 """
 import os
 import subprocess
+import sys
 import webbrowser
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QLabel,
+    QMessageBox,
+    QVBoxLayout,
+)
 from PySide6.QtCore import Qt, QTimer, Signal
 
 from core.manager_base import Environment
@@ -15,7 +24,11 @@ from core.runtime_update import (
     get_python_installer_url,
 )
 from managers.base_worker import BaseCmdWorker
-from managers.pip_manager import PipManager
+from managers.pip_manager import (
+    PipManager,
+    _pip_package_options_key,
+    get_pip_package_options,
+)
 from ui.panels.base_panel import BasePanel
 from core.trace_logger import trace_event, is_trace_enabled, get_trace_path
 
@@ -34,7 +47,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
     def run(self):
         try:
-            self.step_changed.emit(1, "获取源", 4)
+            self.step_changed.emit(1, "Fetch source", 4)
             label = "Node.js" if self.runtime_kind == "node" else "Python"
             self._log(
                 f"Downloading {label} {self.version} installer...",
@@ -75,7 +88,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
                         "system",
                     )
 
-            self.step_changed.emit(2, "下载包", 4)
+            self.step_changed.emit(2, "Download package", 4)
             installer_path, err = download_runtime_installer(
                 self.runtime_kind,
                 self.version,
@@ -90,7 +103,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
             self._log(f"✓ Downloaded to {installer_path}", "success")
 
-            self.step_changed.emit(3, "校验签名", 4)
+            self.step_changed.emit(3, "Verify signature", 4)
             self.progress_changed.emit(3, 0, 0, 0.0, 0.0)
 
             cmd, cmd_err = build_installer_run_command(installer_path, self.runtime_kind)
@@ -100,7 +113,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
                 self.installer_done.emit(False, cmd_err)
                 return
 
-            self.step_changed.emit(4, "系统安装", 4)
+            self.step_changed.emit(4, "Install system package", 4)
             self.progress_changed.emit(4, 0, 0, 0.0, 0.0)
 
             self._log("Running installer (may require administrator privileges)...", "system")
@@ -321,6 +334,7 @@ class PipPanel(BasePanel):
                 card.export_whl_urls_requested.connect(self._on_export_whl_urls)
                 card.update_all_requested.connect(self._update_all_in_env)
                 card.update_package_requested.connect(lambda p, c, e: self._start_pkg_update(p, e))
+                card.config_package_requested.connect(self._config_package)
                 card.remove_package_requested.connect(self._start_pkg_remove)
                 card.add_package_requested.connect(self._start_pkg_install)
                 card.selection_state_changed.connect(self._on_selection_state_changed)
@@ -362,6 +376,12 @@ class PipPanel(BasePanel):
             eta=0.0
         )
         norm_key = self._path_key(env.path)
+        package_options = self._pip_package_options(env.path)
+        for pkg in env.packages:
+            pkg.metadata["supports_config"] = True
+            pkg.metadata["allow_prereleases"] = bool(
+                package_options.get(pkg.norm_name, {}).get("allow_prereleases", False)
+            )
         if norm_key in self._env_cards:
             card = self._env_cards[norm_key]
             card.update_ui()
@@ -373,6 +393,102 @@ class PipPanel(BasePanel):
                 self._scheduled_full_refresh_envs.add(norm_key)
                 QTimer.singleShot(0, lambda path=env.path: self._start_background_full_refresh(path))
         QTimer.singleShot(200, self._check_all_tasks_done)
+
+    def _pip_package_options(self, env_path: str) -> dict:
+        return get_pip_package_options(self.config_mgr, env_path)
+
+    def _config_package(self, package_target: str, env_path: str):
+        env = self._find_env_by_path(self.pip_mgr.environments, env_path)
+        if not env:
+            return
+        target_name = str(package_target or "").split(":", 1)[0].split("==", 1)[0].strip()
+        target_norm = _pip_package_options_key(env.path, target_name)[1]
+        pkg = next((item for item in env.packages if item.norm_name == target_norm), None)
+        if not pkg:
+            return
+
+        from managers.pip_manager import build_pip_source_args
+
+        package_settings = self._pip_package_options(env.path).get(pkg.norm_name, {})
+        allow_prereleases = bool(
+            package_settings.get("allow_prereleases", False)
+            if isinstance(package_settings, dict)
+            else False
+        )
+        source_args = build_pip_source_args(self.config_mgr)
+        source = source_args[1] if len(source_args) > 1 else "System-configured index"
+        install_path = str(pkg.metadata.get("install_path", "")).strip()
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Configure {pkg.name}")
+        dialog.setMinimumWidth(500)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        form.addRow("Package:", QLabel(pkg.name))
+        form.addRow("Installed:", QLabel(pkg.version or "-"))
+        form.addRow("Latest stable:", QLabel(pkg.latest_version or "-"))
+        form.addRow("Package index:", QLabel(source))
+        if install_path:
+            location = QLabel(install_path)
+            location.setWordWrap(True)
+            location.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addRow("Install location:", location)
+        if pkg.version_constraint:
+            form.addRow("Required version:", QLabel(pkg.version_constraint))
+        if pkg.required_by:
+            form.addRow("Required by:", QLabel(", ".join(pkg.required_by)))
+        layout.addLayout(form)
+
+        pre_release_check = QCheckBox("Allow pre-release versions when updating (pip --pre)")
+        pre_release_check.setChecked(allow_prereleases)
+        layout.addWidget(pre_release_check)
+        note = QLabel(
+            "This preference is saved for this package in this Python environment. "
+            "When enabled, the next update command includes --pre."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        from ui.utils import add_copy_details_button
+        add_copy_details_button(
+            dialog,
+            lambda: "\n".join(
+                [
+                    f"Package: {pkg.name}",
+                    f"Installed: {pkg.version or '-'}",
+                    f"Latest stable: {pkg.latest_version or '-'}",
+                    f"Package index: {source}",
+                    f"Allow pre-release versions: {pre_release_check.isChecked()}",
+                    *([f"Install location: {install_path}"] if install_path else []),
+                ]
+            ),
+            buttons,
+        )
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        settings = self.config_mgr.config.pip_settings
+        all_options = settings.setdefault("package_options", {})
+        env_key, _ = _pip_package_options_key(env.path, "")
+        env_options = all_options.setdefault(env_key, {})
+        if pre_release_check.isChecked():
+            env_options[pkg.norm_name] = {"allow_prereleases": True}
+        else:
+            env_options.pop(pkg.norm_name, None)
+            if not env_options:
+                all_options.pop(env_key, None)
+        self.config_mgr.save_config()
+
+        pkg.metadata["supports_config"] = True
+        pkg.metadata["allow_prereleases"] = pre_release_check.isChecked()
+        card = self._env_cards.get(self._path_key(env.path))
+        if card:
+            card.update_package_in_ui(pkg)
 
     def _check_all_tasks_done(self):
         if not self.pip_mgr._active_workers:
@@ -516,6 +632,13 @@ class PipPanel(BasePanel):
             found_names = set()
             
             for new_pkg in found_pkgs:
+                package_options = self._pip_package_options(env.path).get(new_pkg.norm_name, {})
+                new_pkg.metadata["supports_config"] = True
+                new_pkg.metadata["allow_prereleases"] = bool(
+                    package_options.get("allow_prereleases", False)
+                    if isinstance(package_options, dict)
+                    else False
+                )
                 found_names.add(new_pkg.name.lower())
                 if new_pkg.name.lower() in existing_pkg_map:
                     # Update existing
@@ -693,42 +816,43 @@ class PipPanel(BasePanel):
 
         from core.utils import is_self_hosting_env
         if is_self_hosting_env(env.path):
-            py_target = f"-{cycle}" if cycle else ""
-            upgrade_cmd = f'py {py_target} -m venv --upgrade "{env.path}"'.strip()
-
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("当前环境正在运行 OmniPack (锁定中)")
-            box.setText(
-                f"⚠️ 无法在软件内直接升级当前宿主环境\n\n"
-                f"检测到虚拟环境「{env.name}」正被 OmniPack 当前主进程占用。\n\n"
-                f"在 Windows 系统中，正在运行的 python.exe 受到操作系统内核的独占文件锁定，"
-                f"禁止在运行期间覆写程序本身。因此直接在软件内就地升级会触发拒绝访问错误。\n\n"
-                f"【建议操作方式】\n"
-                f"1. 复制下方升级命令；\n"
-                f"2. 退出 OmniPack 并在系统外部终端（PowerShell / CMD）中执行：\n\n"
-                f"   {upgrade_cmd}\n"
+            reply = QMessageBox.question(
+                self,
+                "Update Python after exit",
+                f"The virtual environment \"{env.name}\" is used to run OmniPack.\n\n"
+                f"Python: {current_ver or 'Current version'} -> {latest_ver or 'Available version'}\n\n"
+                "OmniPack will exit before the system shell updates this environment.\n"
+                "The updater does not load OmniPack's third-party packages and will restart OmniPack automatically.\n\n"
+                "Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
             )
-            copy_exit_btn = box.addButton("复制命令并退出 OmniPack", QMessageBox.AcceptRole)
-            copy_btn = box.addButton("仅复制命令", QMessageBox.ActionRole)
-            cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
-            box.setDefaultButton(copy_exit_btn)
-            box.exec()
+            if reply == QMessageBox.Yes:
+                from core.runtime_update import build_python_runtime_update_command
 
-            clicked_btn = box.clickedButton()
-            if clicked_btn in (copy_exit_btn, copy_btn):
-                from PySide6.QtWidgets import QApplication
-                QApplication.clipboard().setText(upgrade_cmd)
-                if clicked_btn == copy_exit_btn:
-                    self._log(f"Upgrade command copied: {upgrade_cmd}. Exiting OmniPack...", "system")
-                    QApplication.instance().quit()
-                else:
-                    self._log(f"Upgrade command copied: {upgrade_cmd}", "system")
-                    QMessageBox.information(
+                commands, reason = build_python_runtime_update_command(
+                    env_type, env.path, cycle, latest_ver
+                )
+                if not commands:
+                    QMessageBox.warning(
                         self,
-                        "已复制到剪贴板",
-                        f"升级命令已成功复制到剪贴板：\n\n{upgrade_cmd}\n\n请在退出 OmniPack 后，在外部终端中粘贴运行。"
+                        "Unable to Update Python",
+                        reason or "No executable Python update command is available.",
                     )
+                    return
+
+                optional_steps = {
+                    index
+                    for index, command in enumerate(commands)
+                    if os.path.basename(str(command[0])).lower() in {"winget", "winget.exe"}
+                    and len(commands) > 1
+                }
+                self.console.log_divider(f"RUNTIME UPDATE in {env.name}")
+                self._start_host_env_update_after_exit(
+                    commands,
+                    env.name,
+                    continue_on_error_commands=optional_steps,
+                )
             return
 
         if env_type == "venv" and os.name == "nt":
@@ -897,17 +1021,17 @@ class PipPanel(BasePanel):
         label = "Node.js" if runtime_kind == "node" else "Python"
         url = get_python_installer_url(version) if runtime_kind == "python" else ""
         msg = (
-            f"winget 无法完成 {label} 的自动升级（本地可能未通过 winget 托管，或源暂未收录该版本）。\n\n"
-            f"是否直接下载官方 {label} {version} 安装程序并执行就地升级？\n\n"
-            f"• 将自动下载官方安装包（约 25~30 MB）并静默执行安装升级。\n"
-            f"• 升级将保留现有环境配置（可能需要管理员权限）。"
+            f"winget could not complete the automatic {label} upgrade (it may not be managed locally by winget, or this version may not be available from the configured source).\n\n"
+            f"Would you like to download the official {label} {version} installer and run an in-place upgrade?\n\n"
+            f"• Download and silently run the official installer (about 25-30 MB).\n"
+            f"• Existing environment settings will be preserved (administrator permission may be required)."
         )
         msg_box = QMessageBox(self)
-        msg_box.setWindowTitle(f"{label} 更新备选方案 — 官方安装程序")
+        msg_box.setWindowTitle(f"{label} Update Alternative - Official Installer")
         msg_box.setText(msg)
-        download_btn = msg_box.addButton("下载并安装 (Download & Install)", QMessageBox.AcceptRole)
-        open_btn = msg_box.addButton("打开官网下载页 (Open Webpage)", QMessageBox.ActionRole)
-        cancel_btn = msg_box.addButton("取消 (Cancel)", QMessageBox.RejectRole)
+        download_btn = msg_box.addButton("Download & Install", QMessageBox.AcceptRole)
+        open_btn = msg_box.addButton("Open Webpage", QMessageBox.ActionRole)
+        cancel_btn = msg_box.addButton("Cancel", QMessageBox.RejectRole)
         msg_box.exec()
         clicked = msg_box.clickedButton()
 
@@ -1001,7 +1125,23 @@ class PipPanel(BasePanel):
         Returns True if the operation should proceed, False to abort.
         """
         from core.utils import is_self_hosting_env
-        if not is_self_hosting_env(env.path):
+        is_host_env = is_self_hosting_env(env.path)
+
+        if is_host_env and action == "update":
+            pkg_desc = ", ".join(pkg_names) if pkg_names else "selected packages"
+            reply = QMessageBox.question(
+                self,
+                "Update the host environment after exit",
+                f"The environment \"{env.name}\" is used to run OmniPack.\n\n"
+                f"Packages to update: {pkg_desc}\n\n"
+                "OmniPack will exit before the system updater applies the update without loading OmniPack dependencies.\n"
+                "OmniPack will restart automatically after the update. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            return reply == QMessageBox.Yes
+
+        if not is_host_env:
             return True
 
         raw_names = []
@@ -1015,21 +1155,21 @@ class PipPanel(BasePanel):
         is_risky = bool(matched_locked) or len(raw_names) > 3
 
         if is_risky:
-            pkg_desc = ", ".join(matched_locked) if matched_locked else (f"{len(raw_names)} 个包" if len(raw_names) > 1 else (raw_names[0] if raw_names else "相关依赖"))
-            action_verb = "更新" if action == "update" else "卸载"
+            pkg_desc = ", ".join(matched_locked) if matched_locked else (f"{len(raw_names)} packages" if len(raw_names) > 1 else (raw_names[0] if raw_names else "related dependencies"))
+            action_verb = "Update" if action == "update" else "Uninstall"
             msg = (
-                f"⚠️ 【当前虚拟环境正用于运行 OmniPack】风险提示\n\n"
-                f"虚拟环境「{env.name}」正被 OmniPack 当前主进程占用。\n\n"
-                f"本次尝试{action_verb}的包涉及：{pkg_desc}。\n"
-                f"在 Windows 系统中，OmniPack 正在使用的图形库及核心动态链接库（.pyd / .dll）已被操作系统内核加锁独占。\n"
-                f"如果在运行期间强行覆盖或删除这些文件，极易触发权限冲突（WinError 32 / 拒绝访问）并可能导致环境或包文件损坏。\n\n"
-                f"【建议操作方式】：\n"
-                f"请先关闭 OmniPack，然后在系统外部终端中执行{action_verb}。\n\n"
-                f"是否仍要强制在内置终端中尝试{action_verb}？"
+                f"⚠️ RISK: The current virtual environment is running OmniPack\n\n"
+                f"Virtual environment \"{env.name}\" is occupied by OmniPack's current process.\n\n"
+                f"Packages involved in this {action_verb.lower()} operation: {pkg_desc}.\n"
+                f"On Windows, the graphics libraries and core native modules (.pyd / .dll) used by OmniPack are locked exclusively by the operating system.\n"
+                f"Forcing these files to be overwritten or deleted while OmniPack is running may cause permission conflicts (WinError 32 / access denied) and could damage the environment or package files.\n\n"
+                f"Recommended action:\n"
+                f"Close OmniPack, then run the {action_verb.lower()} operation in an external terminal.\n\n"
+                f"Still try to force the {action_verb.lower()} operation in the built-in terminal?"
             )
             reply = QMessageBox.warning(
                 self,
-                "宿主环境文件占用风险提示",
+                "Host Environment File Lock Risk",
                 msg,
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
@@ -1037,6 +1177,96 @@ class PipPanel(BasePanel):
             return reply == QMessageBox.Yes
 
         return True
+
+    def _start_host_env_update_after_exit(
+        self,
+        commands: list[list[str]],
+        env_name: str,
+        continue_on_error_commands: set[int] | None = None,
+        post_update_commands: list[list[str]] | None = None,
+    ) -> bool:
+        """Run self-host environment updates after this process exits."""
+        from core.self_update import build_relaunch_command, start_self_update
+
+        optional = continue_on_error_commands or set()
+        task_commands = [
+            {"argv": list(command), "continue_on_error": index in optional}
+            for index, command in enumerate(commands)
+            if command
+        ]
+        task_commands.extend(
+            {"argv": list(command), "continue_on_error": False}
+            for command in post_update_commands or []
+            if command
+        )
+        if not task_commands:
+            QMessageBox.warning(self, "Unable to Update", "No executable update command is available.")
+            return False
+
+        entry_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        try:
+            start_self_update(
+                task_commands,
+                build_relaunch_command(),
+                entry_dir,
+            )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Unable to Start Updater",
+                f"Could not start the post-exit update process: {exc}",
+            )
+            return False
+
+        self._log(
+            f"Queued update for the OmniPack host environment ({env_name}); exiting before changing files.",
+            "system",
+        )
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance().quit()
+        return True
+
+    def _build_host_env_metadata_cleanup_command(self, env, package_targets: list[str]) -> list[str] | None:
+        site_packages = self._get_site_packages_path(env)
+        if not site_packages:
+            return None
+
+        from core.pip_spec import canonicalize_pip_name
+
+        packages_by_name = {
+            canonicalize_pip_name(pkg.name): pkg
+            for pkg in getattr(env, "packages", [])
+        }
+        cleanup_targets = []
+        for target in package_targets:
+            package_ref = str(target).split(":", 1)[0]
+            package_name, separator, pinned_version = package_ref.partition("==")
+            package = packages_by_name.get(canonicalize_pip_name(package_name))
+            expected_version = pinned_version or (
+                str(getattr(package, "latest_version", "") or "") if package else ""
+            )
+            if package_name and expected_version:
+                cleanup_targets.append(f"{package_name}=={expected_version}")
+
+        if not cleanup_targets:
+            return None
+
+        script_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "..",
+                "scripts",
+                "cleanup_duplicate_dist_info.py",
+            )
+        )
+        return [
+            sys.executable,
+            "-S",
+            script_path,
+            os.path.abspath(site_packages),
+            *cleanup_targets,
+        ]
 
     def _update_all_in_env(self, env_path: str):
         env = self._find_env_by_path(self.pip_mgr.environments, env_path)
@@ -1053,11 +1283,23 @@ class PipPanel(BasePanel):
             real_outdated = [pkg.split(":", 1)[0] for pkg in outdated]
             if not self._confirm_host_env_package_mutation(env, real_outdated, action="update"):
                 return
-            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": real_outdated, "marker": marker})
-            
             cmd_lists = self.pip_mgr.build_update_command(env, outdated)
             if cmd_lists and isinstance(cmd_lists[0], str):
                 cmd_lists = [cmd_lists]
+
+            from core.utils import is_self_hosting_env
+            if is_self_hosting_env(env.path):
+                cleanup_command = self._build_host_env_metadata_cleanup_command(
+                    env, outdated
+                )
+                self._start_host_env_update_after_exit(
+                    cmd_lists,
+                    env.name,
+                    post_update_commands=[cleanup_command] if cleanup_command else [],
+                )
+                return
+
+            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": real_outdated, "marker": marker})
                 
             from core.terminal.command_renderer import ShellCommandRenderer
             shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
@@ -1082,11 +1324,23 @@ class PipPanel(BasePanel):
             self.console.log_divider(f"UPDATE {real_name}")
             import uuid
             marker = f"__OMNIPACK_OP_DONE_{uuid.uuid4().hex}__"
-            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": [real_name], "marker": marker})
-            
             cmd_lists = self.pip_mgr.build_update_command(env, [pkg_name])
             if cmd_lists and isinstance(cmd_lists[0], str):
                 cmd_lists = [cmd_lists]
+
+            from core.utils import is_self_hosting_env
+            if is_self_hosting_env(env.path):
+                cleanup_command = self._build_host_env_metadata_cleanup_command(
+                    env, [pkg_name]
+                )
+                self._start_host_env_update_after_exit(
+                    cmd_lists,
+                    env.name,
+                    post_update_commands=[cleanup_command] if cleanup_command else [],
+                )
+                return
+
+            self._active_operations.append({"env_path": env.path, "type": "update", "pkgs": [real_name], "marker": marker})
                 
             from core.terminal.command_renderer import ShellCommandRenderer
             shell_name = os.path.basename(self.terminal._resolve_shell()).lower() if hasattr(self.terminal, "_resolve_shell") else "cmd.exe"
@@ -1175,7 +1429,11 @@ class PipPanel(BasePanel):
                 target_dir = str(executable.parent)
             self._log(f"Opening external terminal at {target_dir}...", "cmd")
             try:
-                subprocess.Popen(f'start cmd /k "cd /d {target_dir}"', shell=True, cwd=target_dir)
+                subprocess.Popen(
+                    ["cmd.exe", "/d", "/k", f'cd /d "{target_dir}"'],
+                    cwd=target_dir,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0,
+                )
             except Exception as e:
                 self._log(f"Failed to open terminal: {e}", "error")
             return
@@ -1298,6 +1556,41 @@ class PipPanel(BasePanel):
 
         total = sum(len(v) for v in env_packages.values())
         self.console.log_divider(f"BATCH UPDATE ({total} packages across {len(env_packages)} environments)")
+
+        from core.utils import is_self_hosting_env
+        host_entries = [
+            (key, env_objects[key], pkg_names)
+            for key, pkg_names in env_packages.items()
+            if is_self_hosting_env(env_objects[key].path)
+        ]
+        if host_entries:
+            for _key, env, pkg_names in host_entries:
+                if not self._confirm_host_env_package_mutation(env, pkg_names, action="update"):
+                    return
+
+            deferred_commands = []
+            for key, env in env_objects.items():
+                commands = self.pip_mgr.build_update_command(env, env_packages[key])
+                if commands and isinstance(commands[0], str):
+                    commands = [commands]
+                deferred_commands.extend(commands)
+
+            cleanup_commands = []
+            for _key, env, pkg_names in host_entries:
+                cleanup_command = self._build_host_env_metadata_cleanup_command(
+                    env, pkg_names
+                )
+                if cleanup_command:
+                    cleanup_commands.append(cleanup_command)
+
+            host_names = ", ".join(env.name for _key, env, _packages in host_entries)
+            self._start_host_env_update_after_exit(
+                deferred_commands,
+                host_names,
+                post_update_commands=cleanup_commands,
+            )
+            return
+
         for key, pkg_names in env_packages.items():
             env = env_objects[key]
             if not self._confirm_host_env_package_mutation(env, pkg_names, action="update"):
@@ -1441,6 +1734,7 @@ class PipPanel(BasePanel):
                 card.export_whl_urls_requested.connect(self._on_export_whl_urls)
                 card.update_all_requested.connect(self._update_all_in_env)
                 card.update_package_requested.connect(lambda p, c, e: self._start_pkg_update(p, e))
+                card.config_package_requested.connect(self._config_package)
                 card.remove_package_requested.connect(self._start_pkg_remove)
                 card.add_package_requested.connect(self._start_pkg_install)
                 card.selection_state_changed.connect(self._on_selection_state_changed)

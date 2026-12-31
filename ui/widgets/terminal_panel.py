@@ -271,7 +271,11 @@ class RealTerminalPanel(QFrame):
         if self.config_mgr:
             shell = getattr(self.config_mgr.config, "terminal_shell", "")
         if not shell:
-            shell = "cmd.exe" if os.name == "nt" else os.environ.get("SHELL", "/bin/bash")
+            if os.name == "nt":
+                from core.terminal.shells import detect_windows_shell
+                shell = detect_windows_shell()
+            else:
+                shell = os.environ.get("SHELL", "/bin/bash")
         return shell
 
     def _restart_pty(self):
@@ -293,6 +297,10 @@ class RealTerminalPanel(QFrame):
         if self._output_thread:
             self._output_thread.wait(2000)
             self._output_thread = None
+
+    def shutdown(self):
+        """Public, idempotent: stop the PTY and join the reader thread."""
+        self._cleanup()
 
     def _cleanup(self):
         if self._cleaned_up:

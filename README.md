@@ -41,7 +41,7 @@ Say goodbye to the "blind" read-only simulated console! OmniPack features a full
 - **Rich ANSI Capabilities**: Streamed output is parsed by the lightweight `pyte` library, supporting full ANSI color palette mapping and dynamic progress bars (e.g. `uv` / `pip` / `pnpm` downloads).
 - **Silent Synchronization & Marker Interceptor**: Changing environments or working directories on the left instantly and silently switches directories (`cd`) or activates virtualenvs in the terminal. When performing package actions, OmniPack writes CLI commands to the terminal and monitors operation success via a unique UUID marker, triggering an incremental **Fast Refresh** on completion.
 - **Adaptive Task Monitor Panel (TaskMonitorWidget)**: Sits conveniently between console and terminal, dynamically toggling between 34px compact mode and 72px expanded view. Tracks 4-stage pipeline execution (Fetch Release -> Download Pkg -> Verify Signature -> System Install) with live download speeds, downloaded/total bytes, ETA, and direct release escape buttons.
-- **Highly Customizable**: Choose your preferred default shell (`cmd.exe`, `powershell.exe`, `pwsh.exe`, or custom shell binaries) and switch console modes instantly between Simulated and Real Terminal.
+- **Adaptive Shell Selection & Process Cleanup**: Windows automatically prefers PowerShell 7, then Windows PowerShell, then `cmd.exe`; macOS/Linux use `$SHELL` with `/bin/sh` fallback. Custom shells and Simulated/Real Terminal modes are configurable. Closing OmniPack also stops the terminal's child processes.
 
 ### 🐍 Python Virtual Environments & Dependency Inspector (uv / pip)
 Break free from command-line flat lists and take total control over every Python environment:
@@ -50,7 +50,8 @@ Break free from command-line flat lists and take total control over every Python
 - **Constraint-Aware Auto-Selection & Safe Intermediates**: Recommends the highest compatible intermediate version (blue `🔒` badge) when the latest version violates constraints. Shows orange `⚠` when no safe path exists. Automatically identifies hardware build variants (e.g. CUDA switching to CPU with `🔀`).
 - **User-Site & System Dual-Path Isolation**: Supports dual-path parallel scanning for user site-packages, with non-admin fallback via `--target` to avoid system pollution.
 - **Virtual Environment Repair Wizard (EnvRepairDialog)**: Flags broken environments with a prominent red `⚠️ Damaged` indicator and provides 3-way remediation: re-installing missing Python versions, rewriting virtualenv links to an existing interpreter, or outputting manual CLI repair scripts.
-- **Self-Hosting Environment Guard**: Detects when a virtual environment is currently hosting the running OmniPack process in source mode, displaying a `[当前宿主]` badge and intercepting modifications to locked libraries (e.g. `PySide6`) or the active interpreter to prevent Windows file lock crashes (WinError 32 / WinError 5).
+- **Self-Hosting Environment Guard & Deferred Updates**: Detects and badges the active source-run environment. Package and Python runtime updates are deferred until OmniPack exits, using PowerShell on Windows and the system shell on Linux/macOS. The updater does not import OmniPack's third-party dependencies, safely removes obsolete duplicate metadata missing `RECORD` after a valid replacement is installed, deduplicates package scan results, and restarts the app after a successful update.
+- **Per-Package Pre-release Updates**: Python package settings can opt in to pip's `--pre` behavior for updates without changing the update policy of other packages.
 - **Wheel Batch Downloader & URL Exporter**: Downloads `.whl` binaries for outdated packages to a local folder in batch, or exports shareable platform-compatible wheel download URLs.
 
 ![OmniPack Python View](./resources/Python.png)
@@ -77,7 +78,7 @@ No need to launch complex CLIs or cluttered third-party app stores. OmniPack nat
 - **Ignore Updates with Blocking Pin**: Integrated with native `winget pin` to toggle Blocking Pins on specific apps via a ⚙ button, showing a `[Pinned]` badge and automatically skipping them in the global "Outdated" filter.
 - **Intelligent Scope Fallback**: If an install or upgrade fails due to write permissions, locked folders, or path mismatch, OmniPack automatically attempts fallback installation with `--scope user`.
 
-![Winget 管理主界面](../resources/Winget.png)
+![Winget 管理主界面](./resources/Winget.png)
 
 ### 🐧 Cross-Platform Runtime Installers & Auto-Setup
 OmniPack handles runtime environment bootstrap across Windows, macOS, and Linux:

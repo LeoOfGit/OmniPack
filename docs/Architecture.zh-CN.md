@@ -26,7 +26,7 @@
 5. **批量更新并发预下载流水线 (Concurrent Pre-Download)**：
    - 批量更新前通过 `WingetConcurrentDownloadWorker` 多线程并发预下载安装包与清单，后续在终端中以 `--manifest <path>` 本地清单模式静默执行，消除网络串行等待。
 6. **运行宿主进程保护原则 (Self-Hosting Guard)**：
-   - 源码模式开发运行时，通过 `is_self_hosting_env` 精确匹配正在托管 OmniPack 运行的虚拟环境，卡片标注 `[当前宿主]`，严厉拦截对核心 GUI 组件（如 `PySide6`）或活动解释器的直接覆盖修改，杜绝 Windows 文件锁导致的进程异常。
+   - 源码模式运行时，通过 `is_self_hosting_env` 精确匹配正在托管 OmniPack 的虚拟环境并标注 `[当前宿主]`。更新宿主环境中的包或 Python 运行时时，先启动平台原生更新器，再退出 OmniPack；更新器等待进程结束后执行更新，并在成功后重新启动程序。其他可能覆盖或删除当前占用文件的操作仍会给出风险确认。
 7. **跨平台原生倾向与运行时自愈 (Platform Agnostic & Auto-Setup)**：
    - **路径中立**: 禁止硬编码 `Scripts` 或 `python.exe`，必须通过 `core/utils.py` 的工具函数进行动态拼接（适配 `bin/python`）。
    - **跨平台运行时安装自愈**: 内置多平台运行时自动下载与静默/交互式部署逻辑。Windows 下支持通过 PowerShell 自动拉取 WinGet 及其安全依赖包；Linux 下支持使用 `uv` 极速安装 Python 并自动配置 Node.js 物理路径软链接；macOS 下支持下载官方 `.pkg` 安装包并流式拉起 GUI 安装器，实现运行环境的无感搭建。启动时后台异步自检并自动补齐缺损的 uv 与 pnpm 后端。
@@ -55,11 +55,13 @@
 - `core/env_detector.py` - **环境探测引擎**。负责 Python/NPM 环境的智能识别、跨平台路径修正（`Scripts` vs `bin`）及环境名称生成。
 - `core/manager_base.py` - **核心协议层**。定义了 `Environment`（含 `is_broken` 与 `broken_reason` 标记）、`Package`、`DepRequirement` 等标准数据模型以及 `PackageManager` 基类。
 - `core/runtime_update.py` - **运行时版本与多平台安装层**。封装 Python/Node 的版本解析、同周期最新补丁检测，优化本地系统 Python 探测直接调用升级，避免强依赖外部 `py` 启动器。
+- `core/self_update.py` - **源码宿主环境延迟更新器**。生成待执行任务并启动 Windows PowerShell 或 POSIX shell 更新脚本，在主进程退出后更新宿主环境，成功后重启 OmniPack。
 - `core/dep_resolver.py` - **依赖拓扑解析引擎**。构建完整依赖图（requires/required_by），针对同名多重路径依赖进行树重构与就近路由。
 - `core/network_proxy.py` - **代理路由与注入层**。提供 `urlopen()` 自定义 opener 以及将全局代理配置注入子进程与内置 PTY 的逻辑。
 - `core/winget_helpers.py` - **WinGet 本地化解析与 ARP 扫描器**。提供等宽表格分割、HKLM/HKCU ARP 注册表深度扫描、原生卸载命令行解析（`parse_uninstall_string`）与构建（`build_native_uninstall_command`）、以及下载清单文件检索。
 - `core/terminal/command_renderer.py` - **跨 Shell 命令渲染器**。深度兼容 `start "" /wait` 在 cmd、PowerShell 与 POSIX 下的转译与多命令连接。
-- `core/terminal/` - **真实 PTY 交互终端引擎**。支持跨平台（Windows `pywinpty` 与 Unix `pty`）的后端接入，底层集成 `pyte` 虚拟屏幕解析 ANSI 颜色与文件标记检测。
+- `core/terminal/shells.py` - **Windows 默认 Shell 探测**。按 PowerShell 7、Windows PowerShell、`cmd.exe` 的顺序选择可用 Shell。
+- `core/terminal/` - **真实 PTY 交互终端引擎**。支持跨平台（Windows `pywinpty` 与 Unix `pty`）的后端接入，底层集成 `pyte` 虚拟屏幕解析 ANSI 颜色与文件标记检测；关闭时清理 Windows 进程树或 Unix 进程组，并回收退出前的缓冲输出。
 - `core/pypi_cache.py` - **PyPI 缓存层**。负责离线搜索索引，确保 `AddPackageDialog` 快速无网查询。
 
 ### /managers - 业务逻辑执行引擎
@@ -78,6 +80,7 @@
 #### /ui/widgets - 颗粒化卡片
 - `ui/widgets/pip_env_card.py`、`ui/widgets/npm_env_card.py` & `ui/widgets/winget_env_card.py` - 镜像化的环境管理卡片。Pip 卡片集成破损修复按钮与宿主标识，Npm 卡片支持运行时快速安装与频道配置。
 - `ui/widgets/package_card.py` - 通用包条目。支持 `[sys]`、`[user]`、`[pnpm]` 等多源徽章展示，精确解析多类型 action target。
+- `ui/widgets/query_status.py` - **异步查询状态组件**。统一展示包配置对话框中的查询中、成功及失败状态。
 - `ui/widgets/task_monitor_widget.py` - **自适应任务监控组件 (`TaskMonitorWidget`)**。支持宽/窄模式自适应、多步骤进度条、瞬时速率/ETA 汇报与 Escape 直达。
 - `ui/widgets/env_repair_dialog.py` - **虚拟环境修复向导 (`EnvRepairDialog`)**。为破损环境提供重装、迁移与手动执行三合一修复策略。
 - `ui/widgets/terminal_panel.py` - **真实 PTY 交互终端组件 (`RealTerminalPanel`)**。支持全按键劫持与 Shell 动态转译。

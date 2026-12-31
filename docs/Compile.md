@@ -9,7 +9,7 @@ Before you begin, ensure your system has the following software installed:
 ### Required Tools
 - **Python 3.10+**: Latest stable version recommended.
 - **C Compiler**: Nuitka requires a C compiler to generate binary files.
-    - **Windows**: [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) (with "Desktop development with C++" workload) is recommended.
+    - **Windows**: Visual Studio with the "Desktop development with C++" workload is recommended. The build script detects supported Visual Studio installations, including Visual Studio Insiders, and falls back to Zig when MSVC is unavailable.
     - **macOS**: Install Xcode or run `xcode-select --install`.
     - **Linux**: Install `gcc` or `clang`.
 
@@ -37,7 +37,7 @@ The project uses Nuitka for compilation and depends on several specific librarie
 
 3. **Install Build Tools**:
    The build script `build_app.py` will automatically check for and install the following dependencies:
-   - `nuitka`: The core compiler. (Only Nuitka version 4.1+ fully support Python 3.14's garbage collection mechanism.)
+   - `nuitka`: The core compiler.
    - `zstandard`: Used to speed up the Nuitka compilation process.
    - `Pillow`: Used for icon conversion.
 
@@ -51,14 +51,19 @@ Run the following in the project root:
 python build_app.py
 ```
 
+The default build reuses Nuitka caches and does not remove the existing `dist` directory. To start from a clean build output, run:
+
+```bash
+python build_app.py --clean
+```
+
 ### Main script execution flow:
-1. **Cleanup**: Deletes the old `dist` directory.
-2. **Environment Check**: Checks and installs necessary Python compilation packages.
+1. **Environment Check**: Imports the required build packages and attempts to install them with pip if any are missing.
 3. **Icon Handling**: 
    - Automatically searches for `resources/OmniPack.png`.
-   - Converts it to `.ico` on Windows.
-   - Processes it as `.icns` on macOS.
-4. **Resource Bundling**: Packages `resources`, `ui/styles`, documentation, and the `uv` engine into the binary.
+   - Uses the existing `.ico` on Windows, or creates one from the PNG if needed.
+   - Uses an existing `.icns` on macOS, or falls back to the PNG.
+4. **Resource Bundling**: Packages non-Python resources from `resources`, `docs`, and `ui`, plus the `uv` executable when it is available on `PATH`.
 5. **Nuitka Compilation**: Generates a standalone executable using `--onefile` mode.
 
 ## 4. Build Output

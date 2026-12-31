@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QMessageBox,
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QThread
 import os
 import subprocess
 import uuid
@@ -18,6 +18,26 @@ from core.utils import StreamingAnsiStripper
 from ui.panels.base_panel import BasePanel
 from core.winget_helpers import find_uninstall_location
 from managers.base_worker import BaseCmdWorker
+from ui.widgets.query_status import QueryStatusWidget
+
+
+class PackageLocationWorker(QThread):
+    location_ready = Signal(str, str, str)  # request_id, location, error
+
+    def __init__(self, request_id: str, package_name: str, package_id: str, parent=None):
+        super().__init__(parent)
+        self.request_id = request_id
+        self.package_name = package_name
+        self.package_id = package_id
+
+    def run(self):
+        try:
+            location = find_uninstall_location(self.package_name, self.package_id)
+        except Exception as exc:
+            self.location_ready.emit(self.request_id, "", str(exc))
+        else:
+            self.location_ready.emit(self.request_id, location, "")
+
 
 class WingetInstallerWorker(BaseCmdWorker):
     """Download and run the WinGet installer from GitHub with precise progress tracking."""
@@ -281,6 +301,8 @@ class WingetPanel(BasePanel):
         self._marker_timer.start(1000)
 
         self._pin_refresh_targets = set()
+        self._package_config_states = {}
+        self._package_location_workers = {}
         self._first_winget_settings_ensured = False
         self._init_proxy_workers = set()
 
@@ -358,8 +380,6 @@ class WingetPanel(BasePanel):
         self.winget_mgr.pin_state_ready.connect(self._on_pin_state_ready)
         if hasattr(self.terminal, "pty_output_ready"):
             self.terminal.pty_output_ready.connect(self._on_pty_output_intercepted)
-        self.winget_mgr.pin_done.connect(self._on_pin_done)
-        self.winget_mgr.pin_state_ready.connect(self._on_pin_state_ready)
 
     def _log(self, msg: str, tag: str = "stdout"):
         self.console.log(msg, tag)
@@ -621,7 +641,7 @@ class WingetPanel(BasePanel):
             "package_id": str(metadata.get("package_id", "")).strip() or pkg.name,
             "scope": str(metadata.get("scope", "")).strip(),
             "installed_scope": str(metadata.get("installed_scope", "")).strip(),
-            "source": str(metadata.get("source", "")).strip(),
+            "source": str(metadata.get("update_source", "") or metadata.get("source", "")).strip(),
         }
 
     def _refresh_single_env(self, env_path: str):
@@ -881,74 +901,71 @@ class WingetPanel(BasePanel):
             metadata["pin_state_known"] = True
             metadata["pinned_blocking"] = False
 
-        if metadata.get("pin_state_known", False):
-            self._open_package_config_dialog(env, pkg)
-            return
+        self._open_package_config_dialog(
+            env,
+            pkg,
+            query_pin=not bool(metadata.get("pin_state_known", False)),
+        )
 
-        pkg_id = str(metadata.get("package_id", "")).strip() or pkg.name
-        self._pin_refresh_targets.add((env.path, package_target))
-        self._log(f"Querying pin state for {pkg.name}...", "system")
-        self.winget_mgr.query_pin_state(env, pkg_id)
+    def _on_pin_state_ready(self, env_path: str, package_id: str, is_pinned: bool, success: bool):
+        self._pin_refresh_targets.discard((env_path, package_id.lower()))
+        for state in list(self._package_config_states.values()):
+            if state["env"].path != env_path or state["package_id"].lower() != package_id.lower():
+                continue
+            state["pin_pending"] = False
+            if success:
+                pkg = state["pkg"]
+                metadata = getattr(pkg, "metadata", {}) or {}
+                metadata["pin_state_known"] = True
+                metadata["pinned_blocking"] = is_pinned
+                metadata["can_update"] = not is_pinned
+                metadata["update_blocked_reason"] = "Pinned by winget" if is_pinned else ""
+                badges = [badge for badge in metadata.get("badges", []) if "[Pinned]" not in str(badge)]
+                if is_pinned:
+                    badges.append({"text": "[Pinned]", "tooltip": "Update is blocked by a winget pin."})
+                metadata["badges"] = badges
+                state["initial_pinned"] = is_pinned
+                state["pin_check"].setChecked(is_pinned)
+                state["pin_check"].setEnabled(not getattr(pkg, "is_missing", False))
+                state["pin_warning"].setVisible(is_pinned and bool(pkg.latest_version))
+            else:
+                state["pin_failed"] = True
+                state["errors"].append("pin status")
+            state["ok_button"].setEnabled(success)
+            self._update_package_config_status(state)
 
-    def _on_pin_state_ready(self, env_path: str, package_id: str, is_pinned: bool):
-        env = self._get_env(env_path)
-        if not env:
-            return
-
-        # Find all pending targets for this package_id and open their dialogs
-        for target in list(self._pin_refresh_targets):
-            t_env_path, t_pkg_target = target
-            if t_env_path == env_path:
-                t_pkg_id = t_pkg_target.split(":", 1)[0]
-                if t_pkg_id.lower() == package_id.lower():
-                    self._pin_refresh_targets.discard(target)
-                    pkg = self._find_package(env, t_pkg_target)
-                    if pkg:
-                        metadata = getattr(pkg, "metadata", {}) or {}
-                        metadata["pin_state_known"] = True
-                        metadata["pinned_blocking"] = is_pinned
-                        metadata["can_update"] = not is_pinned
-                        metadata["update_blocked_reason"] = "Pinned by winget" if is_pinned else ""
-                        badges = [badge for badge in metadata.get("badges", []) if "[Pinned]" not in str(badge)]
-                        if is_pinned:
-                            badges.append({"text": "[Pinned]", "tooltip": "Update is blocked by a winget pin."})
-                        metadata["badges"] = badges
-
-                        self._open_package_config_dialog(env, pkg)
-
-    @staticmethod
-    def _find_uninstall_location(package_name: str, package_id: str = "") -> str:
-        return find_uninstall_location(package_name, package_id)
-
-    def _open_package_config_dialog(self, env, pkg):
+    def _open_package_config_dialog(self, env, pkg, query_pin: bool = False):
         metadata = getattr(pkg, "metadata", {}) or {}
         is_pinned = bool(metadata.get("pinned_blocking", False))
         package_id = str(metadata.get("package_id", "")).strip() or pkg.name
         source_name = str(metadata.get("source", "")).strip() or "(auto)"
-
-        install_location = self._find_uninstall_location(pkg.name, package_id)
-        newer_than_server = bool(metadata.get("newer_than_server", False))
+        is_missing = bool(getattr(pkg, "is_missing", False))
+        request_id = uuid.uuid4().hex
 
         dialog = QDialog(self)
         dialog.setWindowTitle(f"Configure {pkg.name}")
         dialog.setMinimumWidth(520)
         layout = QVBoxLayout(dialog)
 
+        query_status = QueryStatusWidget(dialog)
+        layout.addWidget(query_status)
+
         form = QFormLayout()
         form.addRow("Name:", QLabel(pkg.name))
         form.addRow("ID:", QLabel(package_id))
         form.addRow("Source:", QLabel(source_name))
-        inst_ver = "Not Installed" if getattr(pkg, "is_missing", False) else pkg.version
+        inst_ver = "Not Installed" if is_missing else pkg.version
         form.addRow("Installed:", QLabel(inst_ver))
         form.addRow("Available:", QLabel(pkg.latest_version or "-"))
-        if install_location:
-            loc_lbl = QLabel(install_location)
-            loc_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            loc_lbl.setWordWrap(True)
-            form.addRow("Location:", loc_lbl)
+        location_label = None
+        if not is_missing:
+            location_label = QLabel("Querying...")
+            location_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            location_label.setWordWrap(True)
+            form.addRow("Location:", location_label)
         layout.addLayout(form)
 
-        if newer_than_server:
+        if metadata.get("newer_than_server", False):
             warn = QLabel("Installed version is newer than the winget registry. Downgrading is not recommended.")
             warn.setWordWrap(True)
             warn.setStyleSheet("color: #FFB74D;")
@@ -960,20 +977,43 @@ class WingetPanel(BasePanel):
 
         pin_check = QCheckBox("Ignore updates for this application (winget blocking pin)")
         pin_check.setChecked(is_pinned)
-        if getattr(pkg, "is_missing", False):
-            pin_check.setEnabled(False)
+        pin_check.setEnabled(not query_pin and not is_missing)
+        if is_missing:
             pin_check.setToolTip("Cannot ignore updates for an application that is not installed.")
         layout.addWidget(pin_check)
 
-        if is_pinned and pkg.latest_version:
-            warning = QLabel("This package currently has a newer version, but the update is blocked by a pin.")
-            warning.setWordWrap(True)
-            warning.setStyleSheet("color: #FFB74D;")
-            layout.addWidget(warning)
+        pin_warning = QLabel("This package currently has a newer version, but the update is blocked by a pin.")
+        pin_warning.setWordWrap(True)
+        pin_warning.setStyleSheet("color: #FFB74D;")
+        pin_warning.setVisible(is_pinned and bool(pkg.latest_version))
+        layout.addWidget(pin_warning)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
+        ok_button = buttons.button(QDialogButtonBox.Ok)
+        ok_button.setEnabled(not query_pin)
         buttons.rejected.connect(dialog.reject)
+
+        state = {
+            "dialog": dialog,
+            "env": env,
+            "pkg": pkg,
+            "package_id": package_id,
+            "pin_check": pin_check,
+            "pin_warning": pin_warning,
+            "ok_button": ok_button,
+            "query_status": query_status,
+            "location_label": location_label,
+            "pin_pending": query_pin,
+            "pin_failed": False,
+            "location_pending": not is_missing,
+            "errors": [],
+            "initial_pinned": is_pinned,
+        }
+        self._package_config_states[request_id] = state
+
+        buttons.accepted.connect(lambda request_id=request_id: self._apply_package_config(request_id))
+        buttons.accepted.connect(dialog.accept)
+        dialog.finished.connect(lambda _result, request_id=request_id: self._close_package_config(request_id))
 
         def get_details():
             details = [
@@ -981,25 +1021,97 @@ class WingetPanel(BasePanel):
                 f"ID: {package_id}",
                 f"Source: {source_name}",
                 f"Installed: {inst_ver}",
-                f"Available: {pkg.latest_version or '-'}"
+                f"Available: {pkg.latest_version or '-'}",
             ]
-            if install_location:
-                details.append(f"Location: {install_location}")
+            if location_label:
+                details.append(f"Location: {location_label.text()}")
             return "\n".join(details)
 
         from ui.utils import add_copy_details_button
         add_copy_details_button(dialog, get_details, buttons)
-
         layout.addWidget(buttons)
 
-        if dialog.exec() != QDialog.Accepted:
+        self._update_package_config_status(state)
+        dialog.open()
+        QTimer.singleShot(0, lambda request_id=request_id: self._start_package_config_queries(request_id))
+
+    def _start_package_config_queries(self, request_id: str):
+        state = self._package_config_states.get(request_id)
+        if not state:
             return
 
-        if pin_check.isChecked() == is_pinned:
+        if state["pin_pending"]:
+            env = state["env"]
+            package_id = state["package_id"]
+            key = (env.path, package_id.lower())
+            if key not in self._pin_refresh_targets:
+                self._pin_refresh_targets.add(key)
+                self._log(f"Querying pin state for {state['pkg'].name}...", "system")
+                self.winget_mgr.query_pin_state(env, package_id)
+
+        if state["location_pending"]:
+            worker = PackageLocationWorker(
+                request_id,
+                state["pkg"].name,
+                state["package_id"],
+                self,
+            )
+            worker.location_ready.connect(self._on_package_location_ready)
+            worker.finished.connect(
+                lambda request_id=request_id: self._package_location_workers.pop(request_id, None)
+            )
+            worker.finished.connect(worker.deleteLater)
+            self._package_location_workers[request_id] = worker
+            worker.start()
+
+    def _on_package_location_ready(self, request_id: str, location: str, error: str):
+        state = self._package_config_states.get(request_id)
+        if not state:
+            return
+        state["location_pending"] = False
+        if error:
+            state["errors"].append(f"install location ({error})")
+            state["location_label"].setText("Could not determine location.")
+        else:
+            state["location_label"].setText(location or "Not found")
+        self._update_package_config_status(state)
+
+    def _update_package_config_status(self, state: dict):
+        pending = []
+        if state["pin_pending"]:
+            pending.append("pin status")
+        if state["location_pending"]:
+            pending.append("install location")
+
+        if pending:
+            messages = []
+            if state["errors"]:
+                messages.append(f"Could not query {', '.join(state['errors'])}")
+            messages.append(f"Querying {' and '.join(pending)}...")
+            state["query_status"].set_loading("; ".join(messages))
+        elif state["errors"]:
+            state["query_status"].set_result(
+                f"Could not query {', '.join(state['errors'])}.",
+                success=False,
+            )
+        else:
+            state["query_status"].set_result("")
+
+    def _apply_package_config(self, request_id: str):
+        state = self._package_config_states.get(request_id)
+        if not state or state["pin_pending"] or state["pin_failed"]:
             return
 
-        self.console.log_divider(f"{'PIN' if pin_check.isChecked() else 'UNPIN'} {pkg.name}")
-        self.winget_mgr.set_pin_state(env, self._package_spec(pkg), pin_check.isChecked())
+        pin_enabled = state["pin_check"].isChecked()
+        if pin_enabled == state["initial_pinned"]:
+            return
+
+        pkg = state["pkg"]
+        self.console.log_divider(f"{'PIN' if pin_enabled else 'UNPIN'} {pkg.name}")
+        self.winget_mgr.set_pin_state(state["env"], self._package_spec(pkg), pin_enabled)
+
+    def _close_package_config(self, request_id: str):
+        self._package_config_states.pop(request_id, None)
 
     def _on_pin_done(self, env_path: str, package_id: str, success: bool, enabled: bool):
         action = "Pinned" if enabled else "Unpinned"

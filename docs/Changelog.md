@@ -1,5 +1,66 @@
 # Changelog - OmniPack
 
+## 🇺🇸 [v18] - Deferred Self-Host Updates, Adaptive Terminal Shells, Per-Package Pre-release Updates & Reliability Improvements
+
+<details>
+<summary><b>🇨🇳 [v18] - 宿主环境退出后更新、终端 Shell 自适应与进程清理、按包启用预发布更新及稳定性改进 (中文说明)</b></summary>
+
+<br>
+
+v18 重点改进源码运行时的宿主环境更新流程、内置终端生命周期与 Python 预发布版本管理。更新正在运行 OmniPack 的 Python 环境时，程序会先退出，再由独立的系统更新器操作并在成功后重启；终端默认 Shell 可按系统自动选择，关闭程序时会清理关联进程；Python 包配置新增按包启用 pip `--pre`。此外，WinGet 包详情查询反馈、Python 运行时升级选择及 Windows 编译器探测也得到改进。
+
+### 🔄 源码宿主环境退出后更新
+- 源码运行的 OmniPack 检测到宿主环境包或 Python 运行时更新时，可先启动独立更新器并退出，避免更新当前正在加载的解释器及依赖文件。
+- Windows 使用系统 PowerShell，macOS/Linux 使用 `/bin/sh`；更新器在 OmniPack 退出后执行任务，并在成功后重新启动应用。更新器不依赖 OmniPack 的第三方 Python 包。
+- Python 虚拟环境升级时避免使用目标环境自身的解释器；优先选择同版本周期的外部解释器，不满足条件时明确报告原因。
+
+### 🐍 按包启用 Python 预发布更新
+- Python 包配置支持单独启用预发布版本更新。启用后该包的更新命令带上 pip `--pre`，未启用的包沿用稳定版本更新行为。
+- 更新按钮也会为已允许预发布版本的包保留入口，即使常规版本检查未报告稳定版更新。
+
+### 🖥️ 终端 Shell 自动选择与进程生命周期管理
+- Windows 默认按 `pwsh`、`powershell`、`cmd.exe` 顺序选择可用 Shell；POSIX 系统支持自定义 Shell 与 `$SHELL` 自动选择，并回退到 `/bin/sh`。
+- 关闭 OmniPack 时清理嵌入式终端及其子进程：Windows 结束进程树，POSIX 系统向进程组发送信号；读取线程会在进程退出后排空 PTY 缓冲输出。
+- 设置中提供平台适配的 Shell 选项，已有显式 Shell 配置仍可继续使用。
+
+### 📦 WinGet 包详情查询反馈
+- WinGet 包配置窗口异步查询安装位置与 Pin 状态，并展示查询中、成功或失败信息。
+- Pin 状态尚未确认或查询失败时，不允许提交可能错误覆盖当前 Pin 状态的设置。
+
+### ⚙️ 运行与构建稳定性
+- 延后运行时版本列表请求，直到安装引导组件显示时再异步查询，减少启动阶段的等待。
+- 改进 npm 子进程调用、终端启动与输出收尾处理，降低 Windows 路径含空格及终端关闭时的异常。
+- 宿主环境包更新成功后，自动清理已被新版本替代且缺少 `RECORD` 的损坏旧版元数据；扫描时合并同一包的重复记录，避免更新状态与数量重复显示。
+- Windows 构建脚本改进 MSVC 环境探测，支持 Visual Studio Insiders；默认工具集缺少必要头文件时会选择已安装的完整工具集，并在无法使用 MSVC 时回退到 Zig。`vcvars64.bat` 路径会被正确引用，支持含空格的路径。
+
+</details>
+
+This release improves source-run self-host updates, terminal process management, and per-package Python prerelease handling. Host-environment updates now run through a standalone platform-native updater after OmniPack exits, then restart the app on success. The terminal can choose a default shell per platform and cleans up its child processes when closing. Python package settings can opt in to pip `--pre` independently.
+
+### 🔄 Deferred Self-Host Environment Updates
+- When a source-run OmniPack needs to update packages or the Python runtime in its host environment, it starts a standalone updater and exits before changing files.
+- Windows uses PowerShell; macOS/Linux use `/bin/sh`. The updater waits for OmniPack to exit and relaunches it after a successful update, without importing OmniPack's third-party Python dependencies.
+- Python virtual environment upgrades avoid invoking the target environment's own interpreter. A matching external interpreter is selected when available; otherwise the operation reports why it cannot proceed.
+
+### 🐍 Per-Package Python Pre-release Updates
+- Python package settings can independently enable pip's `--pre` option for updates. Other packages retain their normal stable-version update behavior.
+- Packages opted into prereleases retain an update action even when the normal version check reports no stable-version update.
+
+### 🖥️ Adaptive Terminal Shell Selection & Process Cleanup
+- Windows automatically prefers `pwsh`, then `powershell`, then `cmd.exe`. POSIX systems support a custom shell or `$SHELL`, with `/bin/sh` as the fallback.
+- Closing OmniPack cleans up embedded terminal processes: Windows terminates the process tree, while POSIX systems signal the process group. The reader drains buffered PTY output after process exit.
+- Terminal settings expose platform-appropriate shell options while retaining support for explicit existing shell selections.
+
+### 📦 WinGet Package Detail Query Feedback
+- The WinGet package details dialog queries install location and Pin status asynchronously and reports loading, success, and failure states.
+- Settings cannot be submitted while Pin status is unknown or when its query has failed, avoiding an unintended change to the current Pin state.
+
+### ⚙️ Runtime & Build Reliability
+- Runtime version choices are fetched asynchronously only when the setup widget is shown, reducing work during startup.
+- npm process invocation, terminal startup, and final PTY output handling are more robust, including paths containing spaces on Windows.
+- After a successful host-environment package update, remove superseded broken distribution metadata that lacks a `RECORD`; scanning also merges duplicate records for the same package to prevent duplicate update status and counts.
+- Windows build tooling improves MSVC discovery and supports Visual Studio Insiders. If the default toolset lacks required headers, it selects a complete installed toolset, then falls back to Zig only when MSVC is unavailable. The `vcvars64.bat` path is quoted correctly, including paths with spaces.
+
 ## 🇺🇸 [v17] - WinGet De-elevation & Native Uninstaller Pipeline, Concurrent Pre-download Engine, PNPM Full Integration & Hybrid Management, Adaptive Task Monitor, Venv Repair Wizard, Package Search Delegate Redesign & Self-Hosting Guard
 
 <details>

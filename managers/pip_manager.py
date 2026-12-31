@@ -7,7 +7,7 @@ from PySide6.QtCore import Signal
 from core.manager_base import PackageManager, Environment, Package
 from core.dep_resolver import resolve_dependencies_subprocess, merge_dependency_info
 from core.network_proxy import proxy_urlopen
-from core.pip_spec import extract_pip_requirement_name
+from core.pip_spec import canonicalize_pip_name, extract_pip_requirement_name
 from core.runtime_update import (
     build_python_runtime_update_command,
     check_runtime_patch_update,
@@ -46,6 +46,45 @@ def _parse_target_loc(target: str) -> tuple[str, str]:
         loc = parts[1] if len(parts) > 1 else ""
         return pkg_name, loc
     return target, ""
+
+
+def _pip_package_options_key(env_path: str, package_name: str) -> tuple[str, str]:
+    env_key = os.path.normcase(os.path.normpath(str(env_path or ""))).casefold()
+    package_key = re.sub(r"[-_.]+", "-", str(package_name or "").strip()).lower()
+    return env_key, package_key
+
+
+def get_pip_package_options(config_mgr, env_path: str) -> dict[str, dict]:
+    settings = getattr(config_mgr.config, "pip_settings", {}) or {}
+    package_options = settings.get("package_options", {})
+    if not isinstance(package_options, dict):
+        return {}
+    env_key, _ = _pip_package_options_key(env_path, "")
+    options = package_options.get(env_key, {})
+    if not isinstance(options, dict):
+        return {}
+    return {
+        str(package_name): value
+        for package_name, value in options.items()
+        if isinstance(value, dict)
+    }
+
+
+def _deduplicate_package_records(packages: list[Package]) -> list[Package]:
+    deduplicated: list[Package] = []
+    package_indexes = {}
+    for package in packages:
+        location = str((package.metadata or {}).get("location", ""))
+        key = (canonicalize_pip_name(package.name), location)
+        existing_index = package_indexes.get(key)
+        if existing_index is None:
+            package_indexes[key] = len(deduplicated)
+            deduplicated.append(package)
+        elif compare_versions(
+            package.version, deduplicated[existing_index].version
+        ) > 0:
+            deduplicated[existing_index] = package
+    return deduplicated
 
 
 def resolve_python_executable(env: Environment) -> str:
@@ -222,7 +261,9 @@ class PipManager(PackageManager):
         if env.type == "system" and (use_user_target or not is_admin()):
             from core.utils import get_user_site_packages
             user_site = get_user_site_packages(py_exe)
-            args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
+            if not user_site:
+                return []
+            args = ["--target", user_site]
         else:
             args = ["--system", "--python", env_path] if env.type == "system" else ["--python", py_exe]
             
@@ -265,7 +306,15 @@ class PipManager(PackageManager):
             args = ["--system", "--python", env_path]
             commands.append([uv_path, "pip", "uninstall"] + sys_pkgs + args)
         if user_pkgs:
-            commands.append([py_exe, "-m", "pip", "uninstall", "-y"] + user_pkgs)
+            if env.type == "system":
+                from core.utils import get_user_site_packages
+                user_site = get_user_site_packages(py_exe)
+                if user_site:
+                    commands.append([uv_path, "pip", "uninstall", "--target", user_site] + user_pkgs)
+                else:
+                    user_pkgs = []
+            if user_pkgs:
+                commands.append([uv_path, "pip", "uninstall"] + user_pkgs + ["--python", py_exe])
             
         return commands
 
@@ -273,13 +322,39 @@ class PipManager(PackageManager):
         uv_path = get_uv_path(self.config_mgr)
         env_path = os.path.normpath(env.path)
         py_exe = resolve_python_executable(env)
+        package_options = get_pip_package_options(self.config_mgr, env.path)
+
+        def _group_by_prerelease(targets: list[str]) -> dict[bool, list[str]]:
+            groups = {False: [], True: []}
+            for target in targets:
+                package_ref, _location = _parse_target_loc(target)
+                package_name = package_ref.split("==", 1)[0].strip()
+                _, package_key = _pip_package_options_key(env.path, package_name)
+                options = package_options.get(package_key, {})
+                allow_prereleases = (
+                    bool(options.get("allow_prereleases", False))
+                    if isinstance(options, dict)
+                    else False
+                )
+                groups[allow_prereleases].append(target)
+            return groups
         
         if env.type != "system":
-            real_names = []
-            for name in pkg_names:
-                pkg_name, _ = _parse_target_loc(name)
-                real_names.append(pkg_name)
-            return [[uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + real_names + ["--python", py_exe]]
+            commands = []
+            for allow_prereleases, targets in _group_by_prerelease(pkg_names).items():
+                if not targets:
+                    continue
+                command = [uv_path, "pip", "install", "-U"]
+                if allow_prereleases:
+                    command.append("--pre")
+                real_names = [_parse_target_loc(name)[0] for name in targets]
+                commands.append(
+                    command
+                    + build_pip_source_args(self.config_mgr)
+                    + real_names
+                    + ["--python", py_exe]
+                )
+            return commands
             
         sys_pkgs = []
         user_pkgs = []
@@ -298,21 +373,27 @@ class PipManager(PackageManager):
                 
         from core.utils import is_admin
         commands = []
-        
-        if sys_pkgs:
-            if not is_admin():
-                from core.utils import get_user_site_packages
-                user_site = get_user_site_packages(py_exe)
-                args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
-            else:
-                args = ["--system", "--python", env_path]
-            commands.append([uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + sys_pkgs + args)
-            
-        if user_pkgs:
-            from core.utils import get_user_site_packages
-            user_site = get_user_site_packages(py_exe)
-            args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
-            commands.append([uv_path, "pip", "install", "-U"] + build_pip_source_args(self.config_mgr) + user_pkgs + args)
+
+        def _append_install_commands(targets: list[str], location: str):
+            for allow_prereleases, grouped_targets in _group_by_prerelease(targets).items():
+                if not grouped_targets:
+                    continue
+                command = [uv_path, "pip", "install", "-U"]
+                if allow_prereleases:
+                    command.append("--pre")
+                command += build_pip_source_args(self.config_mgr) + grouped_targets
+                if location == "system" and is_admin():
+                    command += ["--system", "--python", env_path]
+                else:
+                    from core.utils import get_user_site_packages
+                    user_site = get_user_site_packages(py_exe)
+                    if not user_site:
+                        continue
+                    command += ["--target", user_site]
+                commands.append(command)
+
+        _append_install_commands(sys_pkgs, "system")
+        _append_install_commands(user_pkgs, "user")
             
         return commands
 
@@ -762,7 +843,7 @@ class ScanWorker(BaseCmdWorker):
                                 parsed.append(pkg)
                     except Exception as je:
                         self._log(f"JSON Parse Error: {je}", "error")
-                return parsed
+                return _deduplicate_package_records(parsed)
 
             if res.returncode == 0 and res.stdout:
                 system_pkgs = parse_packages_to_list(res.stdout, source_type="system", install_path=system_site_path)
@@ -833,9 +914,15 @@ class ScanWorker(BaseCmdWorker):
                             outdated_map.update(user_outdated)
 
                 # Update objects
+                normalized_outdated = {
+                    canonicalize_pip_name(name): latest
+                    for name, latest in outdated_map.items()
+                    if name
+                }
                 for pkg in pkgs:
-                    if pkg.name in outdated_map:
-                        pkg.latest_version = outdated_map[pkg.name]
+                    pkg_key = canonicalize_pip_name(pkg.name)
+                    if pkg_key in normalized_outdated:
+                        pkg.latest_version = normalized_outdated[pkg_key]
                         pkg.has_update = True
                         count_updates += 1
                         if has_build_variant_mismatch(pkg.version, pkg.latest_version):
@@ -1072,11 +1159,24 @@ class UpdateWorker(BaseCmdWorker):
             if is_user_package:
                 from core.utils import get_user_site_packages
                 user_site = get_user_site_packages(py_exe)
-                args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
+                if not user_site:
+                    self._log(f"Cannot locate a user site-packages directory for {pkg_name}", "error")
+                    self.success = False
+                    return
+                args = ["--target", user_site]
             else:
                 args = ["--system", "--python", env_path] if self.env.type == "system" else ["--python", py_exe]
-            
-            cmd = [uv_path, "pip", "install", "-v", "-U"] + self.source_args + [pkg_name] + args
+
+            allow_prereleases = False
+            for p in getattr(self.env, "packages", []):
+                if p.name == pkg_name or getattr(p, "norm_name", "") == pkg_name:
+                    allow_prereleases = bool(p.metadata.get("allow_prereleases", False))
+                    break
+
+            cmd = [uv_path, "pip", "install", "-v", "-U"]
+            if allow_prereleases:
+                cmd.append("--pre")
+            cmd += self.source_args + [pkg_name] + args
             
             res = self._run_command(cmd, capture_output=True)
             combined_output = "\n".join(part for part in ((res.stdout or ""), (res.stderr or "")) if part)
@@ -1113,12 +1213,12 @@ class BatchUpdateWorker(BaseCmdWorker):
     def run(self):
         try:
             real_pkg_names = []
-            has_user_pkg = False
+            pkg_locations = {}
             for name in self.pkg_names:
                 pkg_name, loc = _parse_target_loc(name)
                 real_pkg_names.append(pkg_name)
                 if loc == "user":
-                    has_user_pkg = True
+                    pkg_locations[pkg_name] = "user"
 
             names = ", ".join(real_pkg_names)
             self._log(f"Batch updating {names} in {self.env.name}...", "system")
@@ -1126,27 +1226,96 @@ class BatchUpdateWorker(BaseCmdWorker):
             env_path = os.path.normpath(self.env.path)
             py_exe = resolve_python_executable(self.env)
 
-            if self.env.type == "system" and not has_user_pkg:
-                user_pkg_names = {p.name for p in getattr(self.env, "packages", []) if p.metadata.get("location") == "user"}
-                for rname in real_pkg_names:
-                    if rname in user_pkg_names:
-                        has_user_pkg = True
-                        break
-            
             from core.utils import is_admin
-            if self.env.type == "system" and (has_user_pkg or not is_admin()):
-                from core.utils import get_user_site_packages
-                user_site = get_user_site_packages(py_exe)
-                args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
+            if self.env.type == "system":
+                for pkg in getattr(self.env, "packages", []):
+                    base_name = getattr(pkg, "norm_name", "") or pkg.name
+                    normalized_base = re.sub(r"[-_.]+", "-", str(base_name)).lower()
+                    for real_name in real_pkg_names:
+                        if normalized_base == re.sub(r"[-_.]+", "-", str(real_name)).lower():
+                            pkg_locations.setdefault(real_name, pkg.metadata.get("location", ""))
             else:
-                args = ["--system", "--python", env_path] if self.env.type == "system" else ["--python", py_exe]
-            
-            cmd = [uv_path, "pip", "install", "-v", "-U"] + self.source_args + real_pkg_names + args
-            res = self._run_command(cmd, capture_output=True)
-            combined_output = "\n".join(part for part in ((res.stdout or ""), (res.stderr or "")) if part)
+                for pkg_name in real_pkg_names:
+                    pkg_locations.setdefault(pkg_name, "venv")
+
+            user_pkg_names = []
+            system_pkg_names = []
+            for pkg_name in real_pkg_names:
+                loc = pkg_locations.get(pkg_name, "")
+                if loc == "user":
+                    user_pkg_names.append(pkg_name)
+                else:
+                    system_pkg_names.append(pkg_name)
+
+            def _group_by_prerelease(names):
+                grouped = {False: [], True: []}
+                package_by_norm = {
+                    re.sub(
+                        r"[-_.]+",
+                        "-",
+                        str(getattr(pkg, "norm_name", "") or pkg.name),
+                    ).lower(): pkg
+                    for pkg in getattr(self.env, "packages", [])
+                }
+                for pkg_name in names:
+                    key = re.sub(r"[-_.]+", "-", pkg_name).lower()
+                    pkg = package_by_norm.get(key)
+                    allow_prereleases = bool(pkg.metadata.get("allow_prereleases", False)) if pkg else False
+                    grouped[allow_prereleases].append(pkg_name)
+                return grouped
+
+            combined_output = []
+            overall_success = True
+
+            def _run_group(names, allow_prereleases, args):
+                nonlocal overall_success
+                if not names:
+                    return
+                cmd = [uv_path, "pip", "install", "-v", "-U"]
+                if allow_prereleases:
+                    cmd.append("--pre")
+                cmd += self.source_args + names + args
+                res = self._run_command(cmd, capture_output=True)
+                combined_output.append("\n".join(part for part in ((res.stdout or ""), (res.stderr or "")) if part))
+                if not self.success:
+                    overall_success = False
+
+            if self.env.type == "system":
+                if system_pkg_names:
+                    if not is_admin():
+                        from core.utils import get_user_site_packages
+                        user_site = get_user_site_packages(py_exe)
+                        if not user_site:
+                            overall_success = False
+                            self._log("Cannot locate a user site-packages directory for system packages", "error")
+                            args = None
+                        else:
+                            args = ["--target", user_site]
+                    else:
+                        args = ["--system", "--python", env_path]
+                    if args is not None:
+                        for allow_prereleases, names in _group_by_prerelease(system_pkg_names).items():
+                            _run_group(names, allow_prereleases, args)
+                if user_pkg_names:
+                    from core.utils import get_user_site_packages
+                    user_site = get_user_site_packages(py_exe)
+                    if not user_site:
+                        overall_success = False
+                        self._log("Cannot locate a user site-packages directory for user packages", "error")
+                    else:
+                        args = ["--target", user_site]
+                        for allow_prereleases, names in _group_by_prerelease(user_pkg_names).items():
+                            _run_group(names, allow_prereleases, args)
+            else:
+                args = ["--python", py_exe]
+                for allow_prereleases, names in _group_by_prerelease(real_pkg_names).items():
+                    _run_group(names, allow_prereleases, args)
+
+            self.success = overall_success
+            combined_output_text = "\n".join(combined_output)
 
             if self.success:
-                if _uv_output_reports_package_changes(combined_output):
+                if _uv_output_reports_package_changes(combined_output_text):
                     self._log(f"✓ Batch updated {len(self.pkg_names)} packages in {self.env.name}", "success")
                 else:
                     self._log(
@@ -1190,7 +1359,17 @@ class RemoveWorker(BaseCmdWorker):
                             break
             
             if is_user_package:
-                cmd = [py_exe, "-m", "pip", "uninstall", "-y", pkg_name]
+                if self.env.type == "system":
+                    from core.utils import get_user_site_packages
+                    user_site = get_user_site_packages(py_exe)
+                    if user_site:
+                        cmd = [uv_path, "pip", "uninstall", "--target", user_site, pkg_name]
+                    else:
+                        self._log(f"Cannot locate a user site-packages directory for {pkg_name}", "error")
+                        self.success = False
+                        return
+                else:
+                    cmd = [uv_path, "pip", "uninstall", pkg_name, "--python", py_exe]
             else:
                 args = ["--system", "--python", env_path] if self.env.type == "system" else ["--python", py_exe]
                 cmd = [uv_path, "pip", "uninstall", pkg_name] + args
@@ -1232,7 +1411,11 @@ class InstallWorker(BaseCmdWorker):
             if self.env.type == "system" and not is_admin():
                 from core.utils import get_user_site_packages
                 user_site = get_user_site_packages(py_exe)
-                args = ["--target", user_site] if user_site else ["--system", "--python", env_path]
+                if not user_site:
+                    self._log("Cannot locate a user site-packages directory", "error")
+                    self.success = False
+                    return
+                args = ["--target", user_site]
             else:
                 args = ["--system", "--python", env_path] if self.env.type == "system" else ["--python", py_exe]
             

@@ -226,7 +226,7 @@ def parse_winget_table(output: str, mode: str = "") -> list[dict]:
     if header_idx < 0:
         # Ultimate fallback: Find the line with Name and Id
         for idx, line in enumerate(lines):
-            if re.search(r'\b(Name|名称)\b', line, re.IGNORECASE) and re.search(r'\b(Id|ID)\b', line):
+            if re.search(r'\bName\b', line, re.IGNORECASE) and re.search(r'\b(Id|ID)\b', line):
                 header_idx = idx
                 break
 
@@ -261,7 +261,7 @@ def parse_winget_table(output: str, mode: str = "") -> list[dict]:
     rows = []
     # If we used the ultimate fallback, the data might start immediately after the header
     data_start_idx = header_idx + 2
-    if data_start_idx < len(lines) and re.search(r'\b(Name|名称)\b', lines[data_start_idx - 1], re.IGNORECASE):
+    if data_start_idx < len(lines) and re.search(r'\bName\b', lines[data_start_idx - 1], re.IGNORECASE):
         # The line after header is data, not a separator
         data_start_idx = header_idx + 1
 
@@ -917,8 +917,8 @@ def detect_uwp_package_info(pkg_base_name: str, manifest_path: Optional[str]) ->
     if not manifest_path or not os.path.exists(manifest_path):
         return is_whitelisted, fallback_name
         
-    manifest_lower = manifest_path.lower()
-    if manifest_lower.startswith("c:\\windows") or "\\systemapps\\" in manifest_lower:
+    manifest_lower = manifest_path.lower().replace("\\", "/")
+    if manifest_lower.startswith("c:/windows") or "/systemapps/" in manifest_lower:
         return False, fallback_name
 
     try:

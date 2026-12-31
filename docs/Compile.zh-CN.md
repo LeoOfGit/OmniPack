@@ -9,7 +9,7 @@
 ### 必备工具
 - **Python 3.10+**: 建议使用最新稳定版。
 - **C 编译器**: Nuitka 需要 C 编译器来生成二进制文件。
-    - **Windows**: 建议安装 [Visual Studio](https://visualstudio.microsoft.com/zh-hans/downloads/) (包含 "使用 C++ 的桌面开发" 工作负载)。
+    - **Windows**: 建议安装包含“使用 C++ 的桌面开发”工作负载的 Visual Studio。编译脚本会探测受支持的 Visual Studio（含 Insiders），找不到 MSVC 时回退到 Zig。
     - **macOS**: 安装 Xcode 或运行 `xcode-select --install`。
     - **Linux**: 安装 `gcc` 或 `clang`。
 
@@ -37,7 +37,7 @@
 
 3. **安装编译工具**:
    编译脚本 `build_app.py` 会自动检查并安装以下依赖：
-   - `nuitka`: 核心编译器（最新版 `Nuitka 4.1+` 才能完整支持 `Python 3.14` 的垃圾回收机制）
+   - `nuitka`: 核心编译器
    - `zstandard`: 用于加速 Nuitka 编译过程
    - `Pillow`: 用于图标转换
 
@@ -51,14 +51,19 @@ OmniPack 提供了一个自动化的编译脚本 `build_app.py`。它会自动�
 python build_app.py
 ```
 
+默认构建会复用 Nuitka 缓存，不会删除已有的 `dist` 目录。若需从干净的构建输出开始，请运行：
+
+```bash
+python build_app.py --clean
+```
+
 ### 脚本主要执行流程：
-1. **清理**: 删除旧的 `dist` 目录。
-2. **环境检测**: 检查并安装必要的 Python 编译包。
+1. **环境检测**: 导入所需的编译包；若有缺失，脚本会尝试通过 pip 安装。
 3. **图标处理**: 
    - 自动寻找 `resources/OmniPack.png`。
-   - 在 Windows 上将其转换为 `.ico`。
-   - 在 macOS 上处理为 `.icns`。
-4. **资源捆绑**: 将 `resources`、`ui/styles`、文档和 `uv` 引擎打包进二进制文件。
+   - Windows 优先使用现有 `.ico`，缺少时才从 PNG 生成。
+   - macOS 优先使用现有 `.icns`，否则使用 PNG。
+4. **资源捆绑**: 将 `resources`、`docs`、`ui` 中的非 Python 资源，以及 PATH 中可找到的 `uv` 可执行文件打包。
 5. **Nuitka 编译**: 使用 `--onefile` 模式生成单文件可执行程序。
 
 ## 4. 输出产物

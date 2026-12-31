@@ -149,19 +149,19 @@ class PipEnvCard(BaseEnvCard):
         from core.utils import is_self_hosting_env
         is_host = is_self_hosting_env(str(self.env.path))
         if is_host:
-            self.host_badge_lbl.setText("[当前宿主 ⚠️]")
+            self.host_badge_lbl.setText("[Current Host ⚠️]")
             self.host_badge_lbl.setStyleSheet(
                 "color: #FFB300; font-weight: bold; background: rgba(255, 179, 0, 0.15); "
                 "border-radius: 3px; padding: 1px 4px;"
             )
             self.host_badge_lbl.setToolTip(
-                "【当前运行宿主】\n"
-                "OmniPack 正在通过此虚拟环境运行。\n"
-                "受 Windows 进程文件锁定限制，python.exe 及当前加载的核心模块（如 PySide6）"
-                "处于独占占用状态，无法直接在软件内更新或升级小版本。"
+                "[Current Runtime Host]\n"
+                "OmniPack is running through this virtual environment.\n"
+                "Because of Windows process file locks, python.exe and currently loaded core modules "
+                "(such as PySide6) are exclusively occupied and cannot be updated or upgraded to a minor version from within the app."
             )
             self.host_badge_lbl.setVisible(True)
-            tooltip = f"⚠️ [OmniPack 正在通过此环境运行 (锁定中)]\n{tooltip}"
+            tooltip = "⚠️ [OmniPack is running through this environment (locked)]"
             self.name_lbl.setToolTip(tooltip)
         else:
             self.host_badge_lbl.setVisible(False)
@@ -214,7 +214,7 @@ class PipEnvCard(BaseEnvCard):
                 if is_host:
                     self.runtime_up_btn.setToolTip(
                         f"Update Python runtime: {runtime_ver} -> {runtime_latest} "
-                        "(⚠️ 当前环境正运行 OmniPack，点击查看外部升级命令)"
+                        "(⚠️ This environment is running OmniPack; click to view external upgrade commands)"
                     )
                 else:
                     self.runtime_up_btn.setToolTip(f"Update Python runtime: {runtime_ver} -> {runtime_latest}")

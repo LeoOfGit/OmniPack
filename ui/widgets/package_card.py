@@ -287,7 +287,7 @@ class PackageCard(QFrame):
                 conf_btn.clicked.connect(lambda: self.config_requested.emit(self._action_target()))
                 row_layout.addWidget(conf_btn)
             # Update Button (Only if update available)
-            if pkg.has_update:
+            if pkg.has_update or bool((pkg.metadata or {}).get("allow_prereleases")):
                 can_update = bool((pkg.metadata or {}).get("can_update", True))
                 blocked_reason = str((pkg.metadata or {}).get("update_blocked_reason", "")).strip()
                 if getattr(pkg, "breaks_constraint", False):
@@ -323,7 +323,12 @@ class PackageCard(QFrame):
                     up_btn.setObjectName("PkgUpdateBtn")
                     if can_update:
                         up_btn.setCursor(Qt.PointingHandCursor)
-                        up_btn.setToolTip(f"Update {pkg.name}")
+                        if pkg.has_update:
+                            up_btn.setToolTip(f"Update {pkg.name}")
+                        else:
+                            up_btn.setToolTip(
+                                f"Try updating {pkg.name} including pre-release versions"
+                            )
                         target_channel = channel or "latest"
                         up_btn.clicked.connect(lambda: self.update_requested.emit(self._action_target(), target_channel))
                     else:

@@ -162,7 +162,8 @@ class ConfigManager:
     @staticmethod
     def _default_terminal_settings() -> Dict[str, str]:
         return {
-            "shell": "cmd",        # cmd | powershell | pwsh | custom
+            # Windows: auto | cmd | powershell | pwsh | custom ; POSIX: auto | custom
+            "shell": "auto",
             "custom_path": "",
         }
 
@@ -236,7 +237,13 @@ class ConfigManager:
     @staticmethod
     def _resolve_terminal_shell(settings: dict) -> str:
         """Convert terminal_settings dict to an executable shell path."""
-        shell_key = str(settings.get("shell", "cmd")).strip().lower()
+        shell_key = str(settings.get("shell", "")).strip().lower()
+        if os.name != "nt":
+            return ConfigManager._resolve_posix_shell(shell_key, settings)
+        shell_key = shell_key or "auto"
+        if shell_key == "auto":
+            from core.terminal.shells import detect_windows_shell
+            return detect_windows_shell()
         _SHELL_MAP = {
             "cmd":        "cmd.exe",
             "powershell": "powershell.exe",
@@ -247,6 +254,31 @@ class ConfigManager:
         if shell_key == "custom":
             return str(settings.get("custom_path", "")).strip() or "cmd.exe"
         return "cmd.exe"
+
+    @staticmethod
+    def _is_executable_file(path: str) -> bool:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    @staticmethod
+    def _resolve_posix_shell(shell_key: str, settings: dict) -> str:
+        """Pick a shell on non-Windows: custom path, $SHELL, then /bin/sh.
+
+        Legacy Windows values (cmd/powershell/pwsh) saved in old profiles
+        fall through to $SHELL.
+        """
+        import shutil
+        if shell_key == "custom":
+            custom = str(settings.get("custom_path", "")).strip()
+            if ConfigManager._is_executable_file(custom):
+                return custom
+        elif shell_key == "pwsh":
+            found = shutil.which("pwsh")
+            if found:
+                return found
+        env_shell = os.environ.get("SHELL", "").strip()
+        if os.path.isabs(env_shell) and ConfigManager._is_executable_file(env_shell):
+            return env_shell
+        return "/bin/sh"
 
     def save_config(self):
         try:

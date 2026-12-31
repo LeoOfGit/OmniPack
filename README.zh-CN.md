@@ -41,7 +41,7 @@ OmniPack 就是为此而生：**它不是系统应用商店，它是你在工程
 - **高色彩 ANSI 与动态进度条**：流式数据由轻量级色彩流解析库 `pyte` 强力驱动，完美支持终端 ANSI 转义字符序列的色彩染色（提供 VS Code 暗色调色盘），并且能完美流式呈现 `uv`、`pip`、`pnpm` 等包管理器的**动态字符进度条**。
 - **静默环境同步与操作 Marker 拦截**：左侧环境卡片与工作目录变化时，主程序可无感地向 PTY 管道发送静默指令，在终端中实现自动 `cd` 切换目录和 `activate` 激活 venv。执行包安装、更新或卸载时，主程序将 CLI 语句写进终端执行，并通过唯一的 UUID 标记（Marker）进行结果过滤与成功捕获，结束后自动触发 UI 的**增量快速刷新 (Fast Refresh)**，响应极为迅速。
 - **自适应任务监控浮动面板 (TaskMonitorWidget)**：常驻于控制台与终端之间，自适应宽屏 34px 紧凑单行与窄屏 72px 详情双行模式。为运行时安装与系统升级提供多步骤流转指示（获取源 -> 下载包 -> 校验签名 -> 系统安装），实时度量瞬时下载速度、已下载/总大小、剩余时间（ETA），并提供官网 Release 直达按钮。
-- **多壳程序支持与高度自定义**：可在设置页面中自主配置控制台默认的 Shell 解释器（内置 `cmd.exe`、`powershell.exe`、`pwsh.exe`，并支持指向任意自定义外部终端程序绝对路径），随时热切换只读模拟控制台（Simulated）与真实交互伪终端（Real Terminal）模式。
+- **Shell 自动选择与进程清理**：Windows 默认按 PowerShell 7、Windows PowerShell、`cmd.exe` 的顺序选择可用 Shell；macOS/Linux 使用 `$SHELL`，不可用时回退到 `/bin/sh`。设置中也可选择自定义 Shell 与模拟/真实终端模式。关闭 OmniPack 时会一并清理终端子进程。
 
 ### 🐍 Python 虚拟环境与依赖深度透视 (uv / pip)
 摆脱命令行的扁平列表黑盒，深度掌控每一个 Python 环境：
@@ -50,7 +50,8 @@ OmniPack 就是为此而生：**它不是系统应用商店，它是你在工程
 - **约束感知深度透视与安全中间版本**：当包的最新版违反依赖约束时，自动搜索历史版本推荐约束范围内的最高安全中间版本（蓝色 `🔒` 高亮且支持一键升级）；若无安全路径则显示橙色 `⚠` 并不被 Outdated 自动勾选。自动识别硬件构建变体（如 CUDA 切到 CPU 显示 `🔀`）。
 - **用户目录与系统环境双轨隔离**：支持 Python user site-packages 的双路径并发扫描与非管理员特权 `--target` 降级，避免破坏全局环境。
 - **虚拟环境破损诊断与三合一修复向导 (EnvRepairDialog)**：当全局 Python 被更新或移除导致虚拟环境失效时，卡片自动标注红色的 `⚠️ Damaged`。向导提供三种修复策略：重新安装原依赖 Python 版本、一键无缝迁移重定向（Rewrite）到系统中其它有效 Python 解释器、或生成手动修复脚本。
-- **源码宿主运行环境自保护 (Self-Hosting Guard)**：源码开发模式下通过 `is_self_hosting_env` 精确识别宿主环境，卡片标注 `[当前宿主]`，严密拦截对核心库（如 `PySide6`）或活动解释器的覆盖升级，规避 Windows 文件锁（WinError 32 / WinError 5）导致的崩溃。
+- **源码宿主环境退出后更新 (Self-Hosting Deferred Update)**：源码运行时识别并标注 `[当前宿主]`。更新宿主环境中的包或 Python 运行时，会先退出 OmniPack，再由平台自带的更新器执行操作并在成功后重启：Windows 使用 PowerShell，Linux/macOS 使用 `/bin/sh`。更新器不导入 OmniPack 的第三方依赖；包更新后会安全清理已被有效新版取代、且缺少 `RECORD` 的旧版分发元数据，并避免重复包记录造成更新数量误报。
+- **按包启用预发布版本更新**：可在 Python 包配置中单独允许 pip 使用 `--pre` 更新该包，不影响其他包的更新策略。
 - **Wheel 批量离线下载与 URL 导出**：支持一键为所有待更新的包批量下载 `.whl` 二进制安装文件至本地目录，或结合 PyPI API 与 Simple 索引导出适配全平台的 wheel 下载直链文本列表。
 
 ![OmniPack Python View](./resources/Python.png)
@@ -77,7 +78,7 @@ OmniPack 就是为此而生：**它不是系统应用商店，它是你在工程
 - **锁定更新 (Blocking Pin)**：原生支持 `winget pin` 指令，一键锁定特定应用版本并展示 `[Pinned]` 徽章。
 - **智能 Scope 自动回退 (Scope Fallback)**：系统级安装受阻时，后台自动回退执行 `--scope user` 权限进行补救重试。
 
-![Winget 管理主界面](../resources/Winget.png)
+![Winget 管理主界面](./resources/Winget.png)
 
 ### 🐧 跨平台运行环境自愈与安装引导
 OmniPack 实现了跨 Windows、macOS 和 Linux 系统的运行时环境自愈与全自动部署：

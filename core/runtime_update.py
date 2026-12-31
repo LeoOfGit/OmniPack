@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Optional
@@ -483,6 +484,38 @@ def resolve_venv_root(env_path: str) -> str:
     return parent
 
 
+def _external_venv_python(
+    py_cmd: Optional[str], venv_root: str, cycle: str
+) -> tuple[Optional[str], str]:
+    """Avoid using the target venv's interpreter to upgrade that same venv."""
+    target_root = os.path.realpath(venv_root)
+    if py_cmd:
+        try:
+            command_inside_venv = (
+                os.path.commonpath((os.path.realpath(py_cmd), target_root)) == target_root
+            )
+        except ValueError:
+            command_inside_venv = False
+        if not command_inside_venv:
+            return py_cmd, ""
+
+    base_python = str(getattr(sys, "_base_executable", "") or "")
+    if not base_python or not os.path.isfile(base_python):
+        return None, f"An external Python {cycle} interpreter is required to upgrade this environment."
+
+    base_path = os.path.realpath(base_python)
+    try:
+        if os.path.commonpath((base_path, target_root)) == target_root:
+            return None, f"An external Python {cycle} interpreter is required to upgrade this environment."
+    except ValueError:
+        pass
+
+    base_cycle = parse_cycle("python", get_python_version(base_python))
+    if base_cycle != cycle:
+        return None, f"An external Python {cycle} interpreter is required to upgrade this environment."
+    return base_python, ""
+
+
 def build_python_runtime_update_command(env_type: str, env_path: str, cycle: str, target_version: str = "") -> tuple[Optional[list[list[str]]], str]:
     """Build command(s) to update the Python runtime.
 
@@ -492,7 +525,7 @@ def build_python_runtime_update_command(env_type: str, env_path: str, cycle: str
     System Python:   single winget command
     Venv (Windows):  two commands — winget update system Python first,
                      then py -X.Y -m venv --upgrade
-    Venv (other):    single pythonX.Y -m venv --upgrade command
+    Venv (other):    single external pythonX.Y -m venv --upgrade command
     """
     cycle = str(cycle or "").strip()
     if not cycle:
@@ -559,8 +592,9 @@ def build_python_runtime_update_command(env_type: str, env_path: str, cycle: str
         return commands, ""
 
     py_cmd = shutil.which(f"python{cycle}")
+    py_cmd, external_python_error = _external_venv_python(py_cmd, venv_root, cycle)
     if not py_cmd:
-        return None, f"python{cycle} is required to upgrade this virtual environment."
+        return None, external_python_error
     return [[py_cmd, "-m", "venv", "--upgrade", venv_root]], ""
 
 

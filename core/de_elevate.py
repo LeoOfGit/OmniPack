@@ -239,11 +239,11 @@ def get_de_elevate_command_prefix() -> list[str]:
             if os.path.isfile(candidate) and candidate.lower().endswith(".exe"):
                 exe_path = candidate
         return [exe_path, "--de-elevate"]
-    return [sys.executable, "-m", "core.de_elevate"]
+    return [sys.executable, os.path.abspath(__file__)]
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         sys.exit(execute_unelevated(sys.argv[1:]))
     else:
-        print("Usage: python -m core.de_elevate <command> [args...]")
+        print("Usage: python de_elevate.py <command> [args...]")

@@ -24,9 +24,6 @@ class PtyOutputThread(QThread):
 
     def run(self):
         while not self._stop_event.is_set():
-            if not self._backend.is_alive():
-                self.process_exited.emit()
-                break
             try:
                 data = self._backend.read(4096)
                 if data:
@@ -34,6 +31,19 @@ class PtyOutputThread(QThread):
             except Exception:
                 if self._stop_event.is_set():
                     break
+            if not self._backend.is_alive():
+                # Drain the PTY after process exit so the final buffered output
+                # is not lost when waitpid reports the child as exited.
+                while not self._stop_event.is_set():
+                    try:
+                        data = self._backend.read(4096)
+                    except Exception:
+                        break
+                    if not data:
+                        break
+                    self.data_ready.emit(data)
+                self.process_exited.emit()
+                break
 
     # ── Control ─────────────────────────────────────────────────────────
 

@@ -146,7 +146,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
     def run(self):
         try:
-            self.step_changed.emit(1, "获取源", 4)
+            self.step_changed.emit(1, "Fetch source", 4)
             label = "Node.js" if self.runtime_kind == "node" else "Python"
             self._log(
                 f"Downloading {label} {self.version} installer...",
@@ -187,7 +187,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
                         "system",
                     )
 
-            self.step_changed.emit(2, "下载包", 4)
+            self.step_changed.emit(2, "Download package", 4)
             installer_path, err = download_runtime_installer(
                 self.runtime_kind,
                 self.version,
@@ -202,7 +202,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
 
             self._log(f"✓ Downloaded to {installer_path}", "success")
 
-            self.step_changed.emit(3, "校验签名", 4)
+            self.step_changed.emit(3, "Verify signature", 4)
             self.progress_changed.emit(3, 0, 0, 0.0, 0.0)
 
             cmd, cmd_err = build_installer_run_command(installer_path, self.runtime_kind)
@@ -212,7 +212,7 @@ class RuntimeInstallerWorker(BaseCmdWorker):
                 self.installer_done.emit(False, cmd_err)
                 return
 
-            self.step_changed.emit(4, "系统安装", 4)
+            self.step_changed.emit(4, "Install system package", 4)
             self.progress_changed.emit(4, 0, 0, 0.0, 0.0)
 
             self._log("Running installer (may require administrator privileges)...", "system")
@@ -724,7 +724,7 @@ class NpmPanel(BasePanel):
 
         current_ver = getattr(env, "runtime_version", "") or "Unknown"
         
-        # 拦截：当环境损坏（即未安装 Node.js）或者版本未知时，询问并触发新装流程
+        # When Node.js is damaged or unavailable, ask before starting a fresh install.
         if getattr(env, "is_broken", False) or current_ver == "Unknown":
             reply = QMessageBox.question(
                 self,
@@ -781,7 +781,7 @@ class NpmPanel(BasePanel):
             )
             nvm_btn = msg_box.addButton("NVM", QMessageBox.AcceptRole)
             msi_btn = msg_box.addButton("MSI Installer", QMessageBox.ActionRole)
-            cancel_btn = msg_box.addButton("取消 (Cancel)", QMessageBox.RejectRole)
+            cancel_btn = msg_box.addButton("Cancel", QMessageBox.RejectRole)
             msg_box.exec()
             clicked = msg_box.clickedButton()
             if clicked == cancel_btn:
@@ -882,7 +882,8 @@ class NpmPanel(BasePanel):
             finished_sig = Signal(bool, str)
             def run(self):
                 try:
-                    res = subprocess.run(["npm", "rebuild"], cwd=env.path, capture_output=True, text=True, shell=True)
+                    npm_executable = "npm.cmd" if os.name == "nt" else "npm"
+                    res = subprocess.run([npm_executable, "rebuild"], cwd=env.path, capture_output=True, text=True)
                     if res.returncode == 0:
                         self.finished_sig.emit(True, "Rebuild completed successfully.")
                     else:
@@ -907,17 +908,17 @@ class NpmPanel(BasePanel):
         label = "Node.js" if runtime_kind == "node" else "Python"
         url = get_node_installer_url(version) if runtime_kind == "node" else ""
         msg = (
-            f"winget 无法完成 {label} 的自动升级（本地可能未通过 winget 托管，或源暂未收录该版本）。\n\n"
-            f"是否直接下载官方 {label} {version} 安装程序并执行就地升级？\n\n"
-            f"• 将自动下载官方安装包（约 25~30 MB）并静默执行安装升级。\n"
-            f"• 升级将保留现有环境配置（可能需要管理员权限）。"
+            f"winget could not complete the automatic {label} upgrade (it may not be managed locally by winget, or this version may not be available from the configured source).\n\n"
+            f"Would you like to download the official {label} {version} installer and run an in-place upgrade?\n\n"
+            f"• Download and silently run the official installer (about 25-30 MB).\n"
+            f"• Existing environment settings will be preserved (administrator permission may be required)."
         )
         msg_box = QMessageBox(self)
-        msg_box.setWindowTitle(f"{label} 更新备选方案 — 官方安装程序")
+        msg_box.setWindowTitle(f"{label} Update Alternative - Official Installer")
         msg_box.setText(msg)
-        download_btn = msg_box.addButton("下载并安装 (Download & Install)", QMessageBox.AcceptRole)
-        open_btn = msg_box.addButton("打开官网下载页 (Open Webpage)", QMessageBox.ActionRole)
-        cancel_btn = msg_box.addButton("取消 (Cancel)", QMessageBox.RejectRole)
+        download_btn = msg_box.addButton("Download & Install", QMessageBox.AcceptRole)
+        open_btn = msg_box.addButton("Open Webpage", QMessageBox.ActionRole)
+        cancel_btn = msg_box.addButton("Cancel", QMessageBox.RejectRole)
         msg_box.exec()
         clicked = msg_box.clickedButton()
 
@@ -1077,7 +1078,11 @@ class NpmPanel(BasePanel):
             else:
                 target_path = env.path
             try:
-                subprocess.Popen(f'start cmd /k "cd /d {target_path}"', shell=True, cwd=target_path)
+                subprocess.Popen(
+                    ["cmd.exe", "/d", "/k", f'cd /d "{target_path}"'],
+                    cwd=target_path,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0,
+                )
             except Exception as e:
                 self._log(f"Failed to open terminal: {e}", "error")
             return
@@ -1358,14 +1363,16 @@ class NpmPanel(BasePanel):
         tags_title_lbl = QLabel("Target Tag (one-click):")
         tags_header_layout.addWidget(tags_title_lbl)
 
-        tags_status_lbl = QLabel("<span style='color: #4cc9f0; font-size: 11px;'>[正在联网查询最新版本...]</span>")
-        tags_header_layout.addWidget(tags_status_lbl)
+        from ui.widgets.query_status import QueryStatusWidget
+        tags_status = QueryStatusWidget(dialog)
+        tags_status.set_loading("Querying npm registry...")
+        tags_header_layout.addWidget(tags_status)
         tags_header_layout.addStretch()
 
         refresh_tags_btn = QPushButton("↻")
         refresh_tags_btn.setObjectName("ActionBtnConfigRefresh")
         refresh_tags_btn.setFixedSize(24, 24)
-        refresh_tags_btn.setToolTip("重新查询最新 Tags 及版本号")
+        refresh_tags_btn.setToolTip("Query the latest tags and versions again")
         tags_header_layout.addWidget(refresh_tags_btn)
 
         layout.addLayout(tags_header_layout)
@@ -1445,7 +1452,7 @@ class NpmPanel(BasePanel):
         _render_tags(channels)
 
         def _fetch_tags():
-            tags_status_lbl.setText("<span style='color: #4cc9f0; font-size: 11px;'>[正在联网查询最新版本...]</span>")
+            tags_status.set_loading("Querying npm registry...")
             refresh_tags_btn.setEnabled(False)
             worker = NpmDistTagsWorker(
                 pkg_name,
@@ -1485,10 +1492,10 @@ class NpmPanel(BasePanel):
                         pkg.has_update = False
 
                     _render_tags(channels)
-                    tags_status_lbl.setText("<span style='color: #4CAF50; font-size: 11px;'>✓ 已更新最新版本</span>")
+                    tags_status.set_result("✓ Latest versions updated")
                 else:
-                    err_msg = error or "无数据"
-                    tags_status_lbl.setText(f"<span style='color: #FF9800; font-size: 11px;'>⚠ 刷新失败 ({err_msg})，使用缓存</span>")
+                    err_msg = error or "No data"
+                    tags_status.set_result(f"⚠ Refresh failed ({err_msg}); using cache", success=False)
 
             worker.tags_ready.connect(_on_tags_loaded)
             worker.start()

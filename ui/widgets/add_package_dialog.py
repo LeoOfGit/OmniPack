@@ -189,7 +189,7 @@ class PackageItemDelegate(QStyledItemDelegate):
         title = f"{name} ({version})" if version else name
         rect = option.rect.adjusted(8, 6, -8, -6)
 
-        # 标题 (加粗)
+        # Title (bold)
         title_font = QFont(option.font)
         title_font.setBold(True)
         painter.setFont(title_font)
@@ -199,7 +199,7 @@ class PackageItemDelegate(QStyledItemDelegate):
         title_rect = QRect(rect.left(), rect.top(), rect.width(), fm.height())
         painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, title)
 
-        # 描述 (小字号、防溢出省略)
+        # Description (small text, ellipsis on overflow)
         desc_font = QFont(option.font)
         desc_font.setPointSize(max(8, option.font.pointSize() - 1))
         painter.setFont(desc_font)

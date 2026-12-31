@@ -3,24 +3,25 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QFrame, QSizePolicy
 )
-from PySide6.QtCore import Qt, Signal, QThread
+from PySide6.QtCore import Qt, Signal, QObject
 from PySide6.QtGui import QIcon
+import threading
 
-class VersionFetchWorker(QThread):
+
+class _VersionBridge(QObject):
     versions_ready = Signal(list)
 
-    def __init__(self, runtime_kind: str, parent=None):
-        super().__init__(parent)
-        self.runtime_kind = runtime_kind
 
-    def run(self):
+def fetch_runtime_version_labels(runtime_kind: str) -> list:
+    """Blocking lookup of selectable runtime versions. Pure Python, no Qt objects."""
+    if True:
         import datetime
         try:
             from core.runtime_update import _fetch_runtime_index
-            data, err = _fetch_runtime_index(self.runtime_kind, timeout=10)
+            data, err = _fetch_runtime_index(runtime_kind, timeout=10)
             if err or not data:
-                self.versions_ready.emit([])
-                return
+                return []
+                return []
                 
             valid_cycles = []
             for row in data:
@@ -75,9 +76,9 @@ class VersionFetchWorker(QThread):
                 else:
                     results.append(v)
                     
-            self.versions_ready.emit(results)
+            return results
         except Exception:
-            self.versions_ready.emit([])
+            return []
 
 class RuntimeSetupWidget(QFrame):
     """
@@ -134,9 +135,17 @@ class RuntimeSetupWidget(QFrame):
             }
         """)
         
+        self._versions_requested = False
+        self._bridge = None
         self._build_ui()
-        self._populate_versions()
-        
+        # Version lookup is deferred until the widget is first shown.
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if not self._versions_requested:
+            self._versions_requested = True
+            self._populate_versions()
+
     def _build_ui(self):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(20, 20, 20, 20)
@@ -233,9 +242,19 @@ class RuntimeSetupWidget(QFrame):
         self.version_combo.setEnabled(False)
         self.version_combo.addItem("Fetching...")
         
-        self._worker = VersionFetchWorker(self.runtime_kind, self)
-        self._worker.versions_ready.connect(self._on_versions_ready)
-        self._worker.start()
+        kind = self.runtime_kind
+        bridge = _VersionBridge(self)
+        bridge.versions_ready.connect(self._on_versions_ready)
+        self._bridge = bridge
+
+        def _job():
+            labels = fetch_runtime_version_labels(kind)
+            try:
+                bridge.versions_ready.emit(labels)
+            except RuntimeError:
+                pass  # widget already destroyed during shutdown
+
+        threading.Thread(target=_job, name="runtime-version-lookup", daemon=True).start()
         
     def _on_versions_ready(self, versions: list):
         self.version_combo.clear()

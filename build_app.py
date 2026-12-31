@@ -9,7 +9,7 @@ from pathlib import Path
 
 from version import __version__
 
-# --- 配置信息 ---
+# --- Configuration ---
 APP_NAME = "OmniPack"
 VERSION = __version__
 COMPANY = "LeoOfGit"
@@ -23,7 +23,7 @@ def run_command(cmd, env=None):
     return result.returncode == 0
 
 def ensure_dependencies():
-    """确保打包所需的 Python 库已安装"""
+    """Ensure Python libraries required for packaging are installed."""
     required = ["nuitka", "zstandard", "Pillow"]
     try:
         import nuitka
@@ -34,14 +34,14 @@ def ensure_dependencies():
         subprocess.run([sys.executable, "-m", "pip", "install", *required])
 
 def load_ignore_patterns():
-    """加载忽略规则"""
+    """Load ignore rules."""
     if not os.path.exists(IGNORE_FILE):
         return []
     with open(IGNORE_FILE, "r", encoding="utf-8") as f:
         return [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
 def should_ignore(path, patterns):
-    """检查路径是否应该被忽略"""
+    """Check whether a path should be ignored."""
     path_str = str(path).replace(os.sep, "/")
     name = os.path.basename(path_str)
     for pattern in patterns:
@@ -54,21 +54,21 @@ def should_ignore(path, patterns):
     return False
 
 def get_data_files():
-    """自动扫描并收集文件，跳过忽略列表，排除 Nuitka 已编译的 Python 源码"""
+    """Scan and collect files, skip ignore rules, and exclude Nuitka-compiled Python sources."""
     patterns = load_ignore_patterns()
     data_files = []
 
-    # 基础要包含的目录
+    # Base directories to include
     base_dirs = ["resources", "docs", "ui"]
 
-    # Nuitka 已将 .py 编译为机器码，作为数据文件再打包一份只会泄露源码
+    # Nuitka has compiled .py files to machine code; packaging the sources again would expose them.
     _SKIP_SUFFIXES = {".py", ".pyc", ".pyo"}
 
     for base in base_dirs:
         if not os.path.exists(base): continue
 
         for root, dirs, files in os.walk(base):
-            # 过滤目录
+            # Filter directories
             dirs[:] = [d for d in dirs if not should_ignore(Path(root) / d, patterns)]
 
             for file in files:
@@ -79,7 +79,7 @@ def get_data_files():
                     continue
                 data_files.append(f"--include-data-file={file_path}={file_path}")
     
-    # 手动添加根目录重要文件
+    # Manually add important root files
     root_files = ["LICENSE", "README.md"]
     for f in root_files:
         if os.path.exists(f) and not should_ignore(f, patterns):
@@ -88,7 +88,7 @@ def get_data_files():
     return data_files
 
 def handle_icons():
-    """智能图标处理逻辑"""
+    """Handle application icons."""
     res_dir = Path("resources")
     png_source = res_dir / f"{APP_NAME}.png"
 
@@ -129,29 +129,50 @@ def handle_icons():
 def _capture_vcvars_env(vcvars_path):
     """Run ``vcvars64.bat`` and return a dictionary of the environment variables it sets.
 
-    The previous implementation built a single command string, which broke when the
-    path contained spaces.  Using ``subprocess.run`` with a *list* argument lets the
-    Windows API handle quoting correctly.
+    ``cmd.exe`` must parse the quoted batch path and ``&&`` operator as shell syntax.
     """
-    # ``call "<path>" && set`` prints the environment after the batch file runs.
-    # Using ``shell=True`` lets ``cmd.exe`` handle the quoting for us, which works
-    # reliably even when the path contains spaces.
-    # The full command that ``cmd`` receives is:
-    #   cmd /c "call \"C:\Path\To\vcvars64.bat\" && set"
-    # ``subprocess.run`` with ``shell=True`` will invoke ``cmd.exe`` automatically.
-    # ``/V:ON`` enables delayed expansion which some Visual Studio batch files rely on.
-    # The command executed is equivalent to:
-    #   cmd /V:ON /C "call \"<vcvars_path>\" && set"
-    cmd = f'cmd /V:ON /C "call \"{vcvars_path}\" && set"'
-    result = subprocess.run(cmd, capture_output=True, text=True, shell=True)
-    if result.returncode != 0:
-        return None
-    env = {}
-    for line in result.stdout.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            env[key] = value
-    return env
+    def _run(toolset_version=None):
+        version_arg = f" -vcvars_ver={toolset_version}" if toolset_version else ""
+        cmd = f'cmd.exe /V:ON /C "call "{vcvars_path}"{version_arg} && set"'
+        result = subprocess.run(cmd, capture_output=True, text=True, shell=True)
+        if result.returncode != 0:
+            return None
+        env = {}
+        for line in result.stdout.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                env[key] = value
+        return env
+
+    def _has_msvc_headers(env):
+        return any(
+            os.path.isfile(os.path.join(include_dir, "excpt.h"))
+            for include_dir in env.get("INCLUDE", "").split(os.pathsep)
+        )
+
+    env = _run()
+    if env is None or _has_msvc_headers(env):
+        return env
+
+    toolsets_dir = Path(vcvars_path).parents[2] / "Tools" / "MSVC"
+    if not toolsets_dir.is_dir():
+        return env
+
+    versions = set()
+    for toolset_dir in toolsets_dir.iterdir():
+        if not (toolset_dir / "include" / "excpt.h").is_file():
+            continue
+        parts = toolset_dir.name.split(".")
+        if len(parts) >= 2:
+            versions.add(".".join(parts[:2]))
+
+    for version in sorted(
+        versions, key=lambda value: tuple(int(part) for part in value.split(".")), reverse=True
+    ):
+        env = _run(version)
+        if env is not None and _has_msvc_headers(env):
+            return env
+    return None
 
 
 def _msvc_version_from_env(env):
@@ -162,8 +183,8 @@ def _msvc_version_from_env(env):
     """
     vctools = env.get("VCToolsVersion", "")
     parts = vctools.split(".")
-    if len(parts) >= 2:
-        return f"{parts[0]}.{parts[1]}"
+    if len(parts) >= 2 and parts[1]:
+        return f"{parts[0]}.{parts[1][0]}"
     return None
 
 
@@ -194,7 +215,7 @@ def detect_msvc_env():
         return None, None
 
     # Allow user to explicitly point to a vcvars64.bat via environment variable.
-    # 1️⃣ 先尝试读取项目根目录下的 ``msvc_path.cfg``，该文件只保存一行完整路径。
+    # 1. First read ``msvc_path.cfg`` at the project root; it contains one complete path.
     cfg_path = os.path.join(os.path.dirname(__file__), "msvc_path.cfg")
     explicit_path = None
     if os.path.isfile(cfg_path):
@@ -206,11 +227,11 @@ def detect_msvc_env():
         except Exception as e:
             print(f"Warning: failed to read {cfg_path}: {e}")
 
-    # 2️⃣ 若配置文件不存在或为空，回退到环境变量 ``MSVC_VCVARS_PATH``。
+    # 2. If the config file is missing or empty, fall back to ``MSVC_VCVARS_PATH``.
     if not explicit_path:
         explicit_path = os.getenv("MSVC_VCVARS_PATH")
 
-    # 3️⃣ 若仍未得到路径，尝试已知的 Insiders 默认位置（保持兼容性）。
+    # 3. If no path is found, try known Insiders locations for compatibility.
     if not explicit_path:
         possible = r"C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat"
         if os.path.isfile(possible):
@@ -234,8 +255,8 @@ def detect_msvc_env():
 
     for vs_base in search_bases:
         # -----------------------------------------------------------------
-        # 0️⃣ 直接检查 ``vs_base`` 本身是否已经是一个完整的 VS edition
-        #    （Insiders 版的结构正是如此）
+        # 0. Check whether ``vs_base`` itself is already a complete VS edition.
+        #    This is the layout used by Insiders builds.
         # -----------------------------------------------------------------
         direct_vcvars = os.path.join(vs_base, "VC", "Auxiliary", "Build", "vcvars64.bat")
         if os.path.isfile(direct_vcvars):
@@ -246,7 +267,7 @@ def detect_msvc_env():
                 return env, ver
 
         # -----------------------------------------------------------------
-        # 1️⃣ 检查 ``vs_base`` 下的子目录是否已经是一个 edition（例如
+        # 1. Check subdirectories below ``vs_base`` for an edition (for example
         #    C:\Program Files\Microsoft Visual Studio\18\Insiders\Community).
         # -----------------------------------------------------------------
         print(f"Scanning base: {vs_base}")
@@ -274,7 +295,7 @@ def detect_msvc_env():
                     return env, None
 
         # -----------------------------------------------------------------
-        # 2️⃣ 传统布局：<year>\<edition>\VC\Auxiliary\Build\vcvars64.bat
+        # 2. Traditional layout: <year>\<edition>\VC\Auxiliary\Build\vcvars64.bat
         # -----------------------------------------------------------------
         for year in sorted(os.listdir(vs_base), reverse=True):
             year_dir = os.path.join(vs_base, year)
@@ -314,16 +335,16 @@ def pack(clean=False):
 
     dist_dir.mkdir(exist_ok=True)
 
-    # 收集需内嵌的数据文件
+    # Collect data files to embed
     data_files = get_data_files()
 
-    # 捆绑 uv 引擎
+    # Bundle the uv engine
     uv_path = shutil.which("uv")
     if uv_path:
         data_files.append(f"--include-data-file={uv_path}=bin/uv.exe")
         print(f"Bundling uv: {uv_path}")
 
-    # --- 编译器选择：优先 MSVC（可利用 clcache 跨构建缓存），不可用时回退 Zig ---
+    # --- Compiler selection: prefer MSVC (supports clcache), fall back to Zig ---
     msvc_env = None
     msvc_ver = None
     compiler_flags = []

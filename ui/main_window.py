@@ -191,6 +191,11 @@ class OmniPackWindow(QMainWindow):
         else:
             self.winget_panel = None
 
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown_terminals)
+
     # ── UI State Persistence ─────────────────────────────────────────────
 
     def _restore_ui_state(self):
@@ -290,7 +295,17 @@ class OmniPackWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_ui_state()
+        self.shutdown_terminals()
         super().closeEvent(event)
+
+    def shutdown_terminals(self):
+        """Stop every embedded PTY and its reader thread (idempotent)."""
+        from ui.widgets.terminal_panel import RealTerminalPanel
+        for term in self.findChildren(RealTerminalPanel):
+            try:
+                term.shutdown()
+            except Exception:
+                pass
 
     # ── Theme ────────────────────────────────────────────────────────────
 
